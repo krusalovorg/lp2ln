@@ -11,6 +11,7 @@ use zerocopy::IntoBytes;
 use zeroize::{Zeroize, Zeroizing};
 
 const GROUP: usize = 32;
+const MAX_RX_GROUPS: usize = 4;
 const MAX_UDP: usize = 65_507;
 const SOCKET_REQUEST: usize = 1024 * 1024;
 const PORT_PREFIX: &[u8] = b"lp2ln/loop-udp/1/port";
@@ -56,9 +57,10 @@ pub struct LocalDatagramFlow {
     flow: Flow,
     sender: LocalDatagramSender,
     rx: Vec<u8>,
+    groups: usize,
 }
 
-/// Reusable application-owned storage for at most one received GRO group.
+/// Reusable application-owned storage for bounded received GRO groups.
 pub struct LocalBatch {
     bytes: Zeroizing<Vec<u64>>,
     end: usize,
@@ -81,11 +83,19 @@ impl LocalBatch {
     }
 }
 trait LocalOutput {
+    fn prepare_groups(&mut self, _groups: usize) {}
     fn clear(&mut self);
     fn push_record(&mut self, p: &[u8], d: Instant);
     fn discard_expired(&mut self, now: Instant) -> (usize, usize);
 }
 impl LocalOutput for LocalBatch {
+    fn prepare_groups(&mut self, groups: usize) {
+        let words = (groups * MAX_UDP).div_ceil(8);
+        if self.bytes.len() < words {
+            self.bytes.resize(words, 0);
+        }
+        self.entries.reserve(groups * 64);
+    }
     fn clear(&mut self) {
         self.bytes[..self.end.div_ceil(8)].zeroize();
         self.end = 0;
@@ -130,7 +140,21 @@ impl Flow {
         self,
         options: LocalDatagramOptions,
     ) -> Result<LocalDatagramFlow> {
+        self.into_local_datagrams_with_receive_groups(options, 1)
+            .await
+    }
+
+    /// Read up to four ready GRO groups per syscall. An available group is returned immediately.
+    pub async fn into_local_datagrams_with_receive_groups(
+        self,
+        options: LocalDatagramOptions,
+        groups: usize,
+    ) -> Result<LocalDatagramFlow> {
         let receive_bytes = options.receive_buffer_bytes;
+        ensure!(
+            (1..=MAX_RX_GROUPS).contains(&groups),
+            "invalid receive-group limit"
+        );
         ensure!(
             (1..=5_000_000).contains(&options.packets_per_second),
             "invalid local egress rate"
@@ -161,7 +185,7 @@ impl Flow {
         // Reserve before enlarging the socket. Linux doubles the requested buffer.
         let credit = shared
             .budget
-            .native(socket_budget + 2 * MAX_UDP + 4096)
+            .native(socket_budget + (groups + 1) * MAX_UDP + 4096)
             .ok_or(FlowError::QueueFull)?;
         udp.set_recv_buffer_size((&sock).into(), receive_bytes)?;
         udp.set_send_buffer_size((&sock).into(), SOCKET_REQUEST)?;
@@ -229,7 +253,8 @@ impl Flow {
                     packets_per_second: options.packets_per_second,
                 })),
             },
-            rx: vec![0; MAX_UDP],
+            rx: vec![0; groups * MAX_UDP],
+            groups,
         })
     }
 }
@@ -322,7 +347,7 @@ impl LocalDatagramFlow {
     pub fn metrics(&self) -> FlowMetrics {
         self.flow.metrics()
     }
-    /// Return one ready receive group, enforcing authenticated TTL again at application handoff.
+    /// Return ready receive groups, enforcing authenticated TTL again at application handoff.
     pub async fn recv_batch(&mut self, out: &mut Vec<(Bytes, Instant)>) -> Result<(), FlowError> {
         self.receive(out).await
     }
@@ -333,35 +358,26 @@ impl LocalDatagramFlow {
         let sock = &self.sender.socket;
         let shared = &self.sender.shared;
         out.clear();
+        out.prepare_groups(self.groups);
         loop {
             shared.close_on_path_change()?;
-            let mut meta = [RecvMeta::default()];
-            let rx = &mut self.rx;
+            let mut meta = [RecvMeta::default(); MAX_RX_GROUPS];
+            let n = self.groups;
+            let storage = &mut self.rx;
             let recv = sock.io.async_io(tokio::io::Interest::READABLE, |s| {
-                sock.udp
-                    .recv(s.into(), &mut [IoSliceMut::new(rx)], &mut meta)
+                let mut bufs = storage.chunks_exact_mut(MAX_UDP);
+                let mut views: [IoSliceMut<'_>; MAX_RX_GROUPS] =
+                    std::array::from_fn(|_| IoSliceMut::new(bufs.next().unwrap_or(&mut [])));
+                sock.udp.recv(s.into(), &mut views[..n], &mut meta[..n])
             });
-            tokio::select! {
+            let count = tokio::select! {
                 biased;
                 _=shared.closed.cancelled()=>return Err(FlowError::Closed),
-                r=recv=>{r.map_err(|_|FlowError::Transport)?;}
-            }
-            let m = &meta[0];
-            if m.addr != sock.remote
-                || m.stride < OVERHEAD
-                || m.stride > MAX_PAYLOAD + OVERHEAD
-                || m.len > self.rx.len()
-                || m.len % m.stride != 0
-                || m.len / m.stride > 64
+                r=recv=>r.map_err(|_|FlowError::Transport)?,
+            };
             {
-                shared.metrics.invalid.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            {
-                let _reservation = shared
-                    .budget
-                    .wire(m.len + 64 * 128)
-                    .ok_or(FlowError::QueueFull)?;
+                let charge: usize = meta[..count].iter().map(|m| m.len + 64 * 128).sum();
+                let _reservation = shared.budget.wire(charge).ok_or(FlowError::QueueFull)?;
                 let mut live = shared.live.lock().unwrap();
                 let l = live.as_mut().ok_or(FlowError::Closed)?;
                 let now = Instant::now();
@@ -370,27 +386,39 @@ impl LocalDatagramFlow {
                 let mut expired = 0u64;
                 let mut invalid = 0u64;
                 let mut replay = 0u64;
-                for w in self.rx[..m.len].chunks_exact(m.stride) {
-                    match l.keys.with_record(KIND_LOCAL_DATA, w, now, |expiry, p| {
-                        auth += 1;
-                        if expiry <= before {
-                            expired += 1;
-                            return;
+                for (m, buffer) in meta[..count].iter().zip(self.rx.chunks_exact(MAX_UDP)) {
+                    if m.addr != sock.remote
+                        || m.stride < OVERHEAD
+                        || m.stride > MAX_PAYLOAD + OVERHEAD
+                        || m.len > MAX_UDP
+                        || m.len % m.stride != 0
+                        || m.len / m.stride > 64
+                    {
+                        invalid += 1;
+                        continue;
+                    }
+                    for w in buffer[..m.len].chunks_exact(m.stride) {
+                        match l.keys.with_record(KIND_LOCAL_DATA, w, now, |expiry, p| {
+                            auth += 1;
+                            if expiry <= before {
+                                expired += 1;
+                                return;
+                            }
+                            if expiry > before.saturating_add(MAX_TTL.as_micros() as u64)
+                                || p.is_empty()
+                            {
+                                invalid += 1;
+                                return;
+                            }
+                            out.push_record(
+                                p,
+                                now + Duration::from_micros((expiry - before) * 2500 / 2501),
+                            );
+                        }) {
+                            Ok(_) => {}
+                            Err(RecordError::Replay) => replay += 1,
+                            Err(_) => invalid += 1,
                         }
-                        if expiry > before.saturating_add(MAX_TTL.as_micros() as u64)
-                            || p.is_empty()
-                        {
-                            invalid += 1;
-                            return;
-                        }
-                        out.push_record(
-                            p,
-                            now + Duration::from_micros((expiry - before) * 2500 / 2501),
-                        );
-                    }) {
-                        Ok(_) => {}
-                        Err(RecordError::Replay) => replay += 1,
-                        Err(_) => invalid += 1,
                     }
                 }
                 shared

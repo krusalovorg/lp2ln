@@ -649,34 +649,40 @@ async fn local_options_share_rate_limit_across_senders() {
     };
     let (left, right) = tokio::join!(
         left.into_local_datagrams_with_options(policy),
-        right.into_local_datagrams()
+        right.into_local_datagrams_with_receive_groups(LocalDatagramOptions::default(), 4)
     );
     let (left, mut right) = (left.unwrap(), right.unwrap());
     let first = left.sender();
     let second = left.sender();
     let payload = [37; 120];
     let deadline = Instant::now() + Duration::from_millis(500);
-    first
-        .try_send_batch(&[(payload.as_slice(), deadline); 32])
-        .unwrap();
+    for len in 117..=120 {
+        first
+            .try_send_batch(&[(&payload[..len], deadline); 8])
+            .unwrap();
+    }
     assert_eq!(
         second.try_send_batch(&[(&payload, deadline)]),
         Err(FlowError::Paced)
     );
     let mut slab = LocalBatch::default();
     let mut n = 0;
+    let mut lengths = [0; 4];
     while n < 32 {
         tokio::time::timeout(MAX_WAIT, right.recv_into(&mut slab))
             .await
             .unwrap()
             .unwrap();
         for (bytes, expiry) in slab.iter() {
-            assert_eq!(bytes, payload);
+            assert!((117..=120).contains(&bytes.len()));
+            assert_eq!(bytes, &payload[..bytes.len()]);
+            lengths[bytes.len() - 117] += 1;
             assert!(expiry > Instant::now());
             n += 1;
         }
     }
     assert_eq!(n, 32);
+    assert_eq!(lengths, [8; 4]);
     assert_eq!(left.metrics().paced, 1);
     drop((left, right, first, second));
     a.stop().await.unwrap();
