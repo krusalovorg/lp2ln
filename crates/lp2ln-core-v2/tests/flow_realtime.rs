@@ -565,3 +565,120 @@ async fn control_exchange_cancellation_and_revocation() {
     listener.stop().await.unwrap();
     assert_eq!(router.ingress_memory().native_credit_bytes, 0);
 }
+
+#[cfg(all(target_os = "linux", feature = "loopback-dataplane"))]
+#[tokio::test]
+async fn local_group_auth_rekey_expiry_and_close() {
+    let a = dialer().await;
+    let (b, address) = listener(true).await;
+    let (first, second) = open(&a, &b, address).await;
+    let legacy = first.sender();
+    let (aa, bb) = tokio::join!(first.into_local_datagrams(), second.into_local_datagrams());
+    let (mut aa, mut bb) = (aa.unwrap(), bb.unwrap());
+    let tx = aa.sender();
+    let mut group = Vec::new();
+    let bytes = [19; 120];
+    let deadline = || Instant::now() + Duration::from_millis(150);
+    assert_eq!(
+        legacy.try_send(&bytes, deadline()),
+        Err(FlowError::Unsupported)
+    );
+    assert_eq!(
+        tx.try_send_batch(&[(&bytes, Instant::now())]),
+        Err(FlowError::Expired)
+    );
+    for _ in 0..2 {
+        tx.try_send_batch(&[(bytes.as_slice(), deadline()); 8])
+            .unwrap();
+        let mut count = 0;
+        while count < 8 {
+            tokio::time::timeout(MAX_WAIT, bb.recv_batch(&mut group))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                group
+                    .iter()
+                    .all(|(p, d)| **p == bytes[..] && *d > Instant::now())
+            );
+            count += group.len();
+        }
+        assert_eq!(count, 8);
+        bb.sender().try_send_batch(&[(&bytes, deadline())]).unwrap();
+        tokio::time::timeout(MAX_WAIT, aa.recv_batch(&mut group))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.len(), 1);
+        aa.control().rotate_keys().await.unwrap();
+    }
+    tx.try_send_batch(&[(&bytes, Instant::now() + Duration::from_millis(8))])
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    tx.try_send_batch(&[(&bytes, deadline())]).unwrap();
+    tokio::time::timeout(MAX_WAIT, bb.recv_batch(&mut group))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(group.len(), 1);
+    assert!(bb.metrics().expired > 0);
+    drop(aa);
+    assert_eq!(
+        tx.try_send_batch(&[(&bytes, deadline())]),
+        Err(FlowError::Closed)
+    );
+    tokio::time::timeout(MAX_WAIT, bb.recv_batch(&mut group))
+        .await
+        .unwrap()
+        .unwrap_err();
+    drop((bb, tx, legacy));
+    a.stop().await.unwrap();
+    b.stop().await.unwrap();
+}
+
+#[cfg(all(target_os = "linux", feature = "loopback-dataplane"))]
+#[tokio::test]
+async fn local_options_share_rate_limit_across_senders() {
+    use lp2ln_core_v2::flow::{LocalBatch, LocalDatagramOptions};
+    let a = dialer().await;
+    let (b, address) = listener(true).await;
+    let (left, right) = open(&a, &b, address).await;
+    let policy = LocalDatagramOptions {
+        receive_buffer_bytes: 64 * 1024,
+        packets_per_second: 1,
+    };
+    let (left, right) = tokio::join!(
+        left.into_local_datagrams_with_options(policy),
+        right.into_local_datagrams()
+    );
+    let (left, mut right) = (left.unwrap(), right.unwrap());
+    let first = left.sender();
+    let second = left.sender();
+    let payload = [37; 120];
+    let deadline = Instant::now() + Duration::from_millis(500);
+    first
+        .try_send_batch(&[(payload.as_slice(), deadline); 32])
+        .unwrap();
+    assert_eq!(
+        second.try_send_batch(&[(&payload, deadline)]),
+        Err(FlowError::Paced)
+    );
+    let mut slab = LocalBatch::default();
+    let mut n = 0;
+    while n < 32 {
+        tokio::time::timeout(MAX_WAIT, right.recv_into(&mut slab))
+            .await
+            .unwrap()
+            .unwrap();
+        for (bytes, expiry) in slab.iter() {
+            assert_eq!(bytes, payload);
+            assert!(expiry > Instant::now());
+            n += 1;
+        }
+    }
+    assert_eq!(n, 32);
+    assert_eq!(left.metrics().paced, 1);
+    drop((left, right, first, second));
+    a.stop().await.unwrap();
+    b.stop().await.unwrap();
+}

@@ -190,6 +190,7 @@ fn fresh_record_pair(epoch: u32) -> (RecordKeys, RecordKeys) {
         id: FlowId([0x42; 16]),
         next: [0; 2],
         replay: std::array::from_fn(|_| ReplayWindow::default()),
+        scratch: RecordScratch::new(),
     };
     (
         create(
@@ -285,4 +286,40 @@ fn noise_identity_certificate_requires_expected_role_binding_and_static_key() {
     assert!(verify(local.peer_id(), Role::Initiator, &key, &cert).is_err());
     assert!(verify(local.peer_id(), Role::Responder, &[99; 32], &cert).is_err());
     assert!(verify(local.peer_id(), Role::Responder, &key, &[0; 72]).is_err());
+}
+
+#[test]
+fn record_scratch_erases_success_errors_and_panics() {
+    let (mut tx, mut rx) = fresh_record_pair(0);
+    for size in [1, 7, 8, 9, 120, MAX_RECORD_SIZE - OVERHEAD] {
+        let wire = tx.seal(KIND_DATA, 4, &vec![0xa5; size]).unwrap();
+        assert!(tx.scratch.0.iter().all(|word| *word == 0));
+        let mut bad = wire.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(rx.open(KIND_DATA, &bad).is_err());
+        assert!(rx.scratch.0.iter().all(|word| *word == 0));
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = rx.open_with(KIND_DATA, &wire, |_| panic!("callback unwound"));
+        }));
+        assert!(unwound.is_err());
+        assert!(rx.scratch.0.iter().all(|word| *word == 0));
+        assert_eq!(rx.open(KIND_DATA, &wire), Err(RecordError::Replay));
+    }
+}
+
+#[test]
+fn local_domains_and_nonce_exhaustion() {
+    let (mut a, mut b) = fresh_record_pair(0);
+    a.next[0] = MAX_RECORDS_PER_EPOCH - 2;
+    let first = a.seal(KIND_DATA, 100, b"a").unwrap();
+    let second = a.seal(KIND_LOCAL_DATA, 110, b"b").unwrap();
+    assert_ne!(first[4..12], second[4..12]);
+    assert!(a.seal(KIND_LOCAL_DATA, 100, b"b").is_err());
+    assert!(a.seal(KIND_DATA, 100, b"a").is_err());
+    assert_eq!(b.open(KIND_DATA, &second), Err(RecordError::Invalid));
+    assert_eq!(b.open(KIND_LOCAL_DATA, &second).unwrap().1, b"b");
+    assert_eq!(b.open(KIND_DATA, &first).unwrap().1, b"a");
+    assert_eq!(b.open(KIND_LOCAL_DATA, &second), Err(RecordError::Replay));
+    let ctl = a.seal(KIND_REKEY, 0, b"rotate").unwrap();
+    assert_eq!(b.open(KIND_REKEY, &ctl).unwrap().1, b"rotate");
 }

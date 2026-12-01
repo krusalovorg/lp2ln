@@ -7,7 +7,8 @@ use rand::TryRngCore;
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use zeroize::Zeroizing;
+use zerocopy::IntoBytes;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{NodeKeypair, secure_channel::ReplayWindow};
 
@@ -21,12 +22,16 @@ const NOISE_SUITE: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
 const MAX_HANDSHAKE: usize = 2048;
 const CERT_LIFETIME_SECS: u64 = 300;
 const MAX_RECORDS_PER_EPOCH: u64 = 1 << 32;
-const MAX_RECORD_SIZE: usize = 8192;
+pub(crate) const MAX_RECORD_SIZE: usize = 8192;
 const RECORD_HEADER: usize = 39;
 const LOOKUP_HEADER: usize = 12;
 const TAG_BYTES: usize = 16;
 pub(crate) const OVERHEAD: usize = RECORD_HEADER + LOOKUP_HEADER + TAG_BYTES;
 pub(crate) const KIND_DATA: u8 = 1;
+pub(crate) const KIND_LOCAL_DATA: u8 = 6;
+fn nonce_lane(kind: u8) -> usize {
+    usize::from(!matches!(kind, KIND_DATA | KIND_LOCAL_DATA))
+}
 pub(crate) const KIND_SYNC: u8 = 2;
 pub(crate) const KIND_ACK: u8 = 3;
 pub(crate) const KIND_REKEY: u8 = 4;
@@ -415,6 +420,7 @@ pub(crate) async fn noise_xx(
         role: binding.role,
         next: [0; 2],
         replay: std::array::from_fn(|_| ReplayWindow::default()),
+        scratch: RecordScratch::new(),
     })
 }
 
@@ -425,6 +431,27 @@ pub(crate) enum RecordError {
     Epoch,
 }
 
+struct RecordScratch(Zeroizing<Vec<u64>>);
+
+/// Wipe every touched word on success, authentication failure, and unwinding.
+struct UsedWords<'a>(&'a mut [u64]);
+
+impl Drop for UsedWords<'_> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl RecordScratch {
+    fn new() -> Self {
+        Self(Zeroizing::new(vec![0; MAX_RECORD_SIZE.div_ceil(8)]))
+    }
+
+    fn use_bytes(&mut self, len: usize) -> UsedWords<'_> {
+        UsedWords(&mut self.0[..len.div_ceil(8)])
+    }
+}
+
 pub(crate) struct RecordKeys {
     state: snow::StatelessTransportState,
     epoch: u32,
@@ -432,37 +459,76 @@ pub(crate) struct RecordKeys {
     role: Role,
     next: [u64; 2],
     replay: [ReplayWindow; 2],
+    scratch: RecordScratch,
 }
 
 impl RecordKeys {
     pub(crate) fn seal(&mut self, kind: u8, expires: u64, data: &[u8]) -> Result<Vec<u8>> {
+        ensure!(
+            data.len() <= MAX_RECORD_SIZE - OVERHEAD,
+            "Flow record too big"
+        );
+        let mut wire = vec![0; OVERHEAD + data.len()];
+        self.seal_into(kind, expires, data, &mut wire)?;
+        Ok(wire)
+    }
+
+    pub(super) fn seal_into(
+        &mut self,
+        kind: u8,
+        expires: u64,
+        data: &[u8],
+        wire: &mut [u8],
+    ) -> Result<()> {
         // Each directional key has two disjoint nonce domains. A delayed
         // reliable control record can't be displaced by fast DATAGRAMs.
-        let lane = usize::from(kind != KIND_DATA);
+        let lane = nonce_lane(kind);
         ensure!(
-            self.next[lane] < MAX_RECORDS_PER_EPOCH && data.len() <= MAX_RECORD_SIZE - OVERHEAD,
+            self.next[lane] < MAX_RECORDS_PER_EPOCH
+                && data.len() <= MAX_RECORD_SIZE - OVERHEAD
+                && wire.len() == OVERHEAD + data.len(),
             "Flow epoch exhausted or record too big"
         );
         let nonce = (self.next[lane] << 1) | lane as u64;
         self.next[lane] += 1;
-        let mut plain = Zeroizing::new(Vec::with_capacity(RECORD_HEADER + data.len()));
-        plain.push(VERSION);
-        plain.extend_from_slice(&self.id.0);
-        plain.extend_from_slice(&self.epoch.to_be_bytes());
-        plain.extend_from_slice(&nonce.to_be_bytes());
-        plain.push(kind);
-        plain.push(self.role.wire());
-        plain.extend_from_slice(&expires.to_be_bytes());
-        plain.extend_from_slice(data);
-        let mut encrypted = vec![0; LOOKUP_HEADER + plain.len() + TAG_BYTES];
-        encrypted[..4].copy_from_slice(&self.epoch.to_be_bytes());
-        encrypted[4..12].copy_from_slice(&nonce.to_be_bytes());
-        self.state
-            .write_message(nonce, &plain, &mut encrypted[LOOKUP_HEADER..])?;
-        Ok(encrypted)
+        let plain_len = RECORD_HEADER + data.len();
+        let used = self.scratch.use_bytes(plain_len);
+        let plain = &mut used.0.as_mut_bytes()[..plain_len];
+        plain[0] = VERSION;
+        plain[1..17].copy_from_slice(&self.id.0);
+        plain[17..21].copy_from_slice(&self.epoch.to_be_bytes());
+        plain[21..29].copy_from_slice(&nonce.to_be_bytes());
+        plain[29] = kind;
+        plain[30] = self.role.wire();
+        plain[31..39].copy_from_slice(&expires.to_be_bytes());
+        plain[39..].copy_from_slice(data);
+        wire[..4].copy_from_slice(&self.epoch.to_be_bytes());
+        wire[4..12].copy_from_slice(&nonce.to_be_bytes());
+        let result = self
+            .state
+            .write_message(nonce, plain, &mut wire[LOOKUP_HEADER..]);
+        result.map(|_| ()).map_err(Into::into)
     }
 
     pub(crate) fn open(&mut self, kind: u8, wire: &[u8]) -> Result<(u64, Vec<u8>), RecordError> {
+        self.open_with(kind, wire, |payload| payload.to_vec())
+    }
+
+    fn open_with<T>(
+        &mut self,
+        kind: u8,
+        wire: &[u8],
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Result<(u64, T), RecordError> {
+        self.read_record(kind, wire, |_, data| read(data))
+    }
+
+    fn read_record<T>(
+        &mut self,
+        kind: u8,
+        wire: &[u8],
+        read: impl FnOnce(u64, &[u8]) -> T,
+    ) -> Result<(u64, T), RecordError> {
         if !(OVERHEAD..=MAX_RECORD_SIZE).contains(&wire.len()) {
             return Err(RecordError::Invalid);
         }
@@ -470,30 +536,35 @@ impl RecordKeys {
             return Err(RecordError::Epoch);
         }
         let nonce = u64::from_be_bytes(wire[4..12].try_into().unwrap());
-        let lane = usize::from(kind != KIND_DATA);
+        let lane = nonce_lane(kind);
         let seq = nonce >> 1;
         if nonce & 1 != lane as u64 || seq >= MAX_RECORDS_PER_EPOCH {
             return Err(RecordError::Invalid);
         }
-        let mut plain = Zeroizing::new(vec![0; wire.len() - LOOKUP_HEADER]);
-        let len = self
-            .state
-            .read_message(nonce, &wire[LOOKUP_HEADER..], plain.as_mut())
-            .map_err(|_| RecordError::Invalid)?;
-        if len < RECORD_HEADER
-            || plain[0] != VERSION
-            || plain[1..17] != self.id.0
-            || plain[17..29] != wire[..12]
-            || plain[29] != kind
-            || plain[30] != (self.role.wire() ^ 1)
-        {
-            return Err(RecordError::Invalid);
-        }
-        if !self.replay[lane].check_and_record(seq) {
-            return Err(RecordError::Replay);
-        }
-        let expiry = u64::from_be_bytes(plain[31..39].try_into().unwrap());
-        Ok((expiry, plain[RECORD_HEADER..len].to_vec()))
+        let cipher = &wire[LOOKUP_HEADER..];
+        let used = self.scratch.use_bytes(cipher.len());
+        let plain = &mut used.0.as_mut_bytes()[..cipher.len()];
+        let result = (|| {
+            let len = self
+                .state
+                .read_message(nonce, cipher, plain)
+                .map_err(|_| RecordError::Invalid)?;
+            if len < RECORD_HEADER
+                || plain[0] != VERSION
+                || plain[1..17] != self.id.0
+                || plain[17..29] != wire[..12]
+                || plain[29] != kind
+                || plain[30] != (self.role.wire() ^ 1)
+            {
+                return Err(RecordError::Invalid);
+            }
+            if !self.replay[lane].check_and_record(seq) {
+                return Err(RecordError::Replay);
+            }
+            let expiry = u64::from_be_bytes(plain[31..39].try_into().unwrap());
+            Ok((expiry, read(expiry, &plain[RECORD_HEADER..len])))
+        })();
+        result
     }
 
     pub(crate) fn epoch(&self) -> u32 {
@@ -543,16 +614,35 @@ impl Epochs {
         wire: &[u8],
         now: Instant,
     ) -> Result<(u64, Vec<u8>), RecordError> {
+        self.open_kind(KIND_DATA, wire, now)
+    }
+
+    pub(super) fn open_kind(
+        &mut self,
+        kind: u8,
+        wire: &[u8],
+        now: Instant,
+    ) -> Result<(u64, Vec<u8>), RecordError> {
+        self.with_record(kind, wire, now, |_, p| p.to_vec())
+    }
+
+    pub(super) fn with_record<T>(
+        &mut self,
+        kind: u8,
+        wire: &[u8],
+        now: Instant,
+        read: impl FnOnce(u64, &[u8]) -> T,
+    ) -> Result<(u64, T), RecordError> {
         self.retire(now);
-        match self.current.open(KIND_DATA, wire) {
-            Err(RecordError::Epoch) => self
-                .previous
-                .as_mut()
-                .ok_or(RecordError::Epoch)?
-                .1
-                .open(KIND_DATA, wire),
-            result => result,
+        if !(OVERHEAD..=MAX_RECORD_SIZE).contains(&wire.len()) {
+            return Err(RecordError::Invalid);
         }
+        let keys = if wire[..4] == self.current.epoch.to_be_bytes() {
+            &mut self.current
+        } else {
+            &mut self.previous.as_mut().ok_or(RecordError::Epoch)?.1
+        };
+        keys.read_record(kind, wire, read)
     }
 }
 
