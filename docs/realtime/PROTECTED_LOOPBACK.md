@@ -21,3 +21,25 @@ LP2LN_LOCAL_PAIRS=8 taskset -c 0-15 cargo test --locked --release -p lp2ln-core-
 ```
 
 For a paired comparison, copy only `tests/flow_realtime/local_rate.rs` and its conditional module declaration into an isolated checkout of the reference revision. Build both binaries before timing. Preserve the affinity, order, toolchain and flags. The matrix measures both endpoints on one physical host. The portable WAN path and the relay each have separate measurements. [WAN datagram A/B](WAN_DATAGRAMS.md) · [Single-hop relay](CIRCUITS.md)
+
+## One peer pair with CPU affinity
+
+Nine additional branch trials ran both endpoints and their runtime workers in one process with a fixed CPU set. Each trial used one pair, 120-byte application payloads, batches of 32 and a four-second window. The order of the three configurations rotated on each repetition.
+
+| Allowed logical CPUs | Cores reported by WSL2 | Median delivered PPS | Range across three trials |
+|---|---|---:|---:|
+| 0 | One logical CPU on core 0 | 297,168 | 294,400–297,456 |
+| 0,1 | Two SMT siblings on core 0 | 560,400 | 553,208–565,104 |
+| 0,2 | One logical CPU on each of cores 0 and 1 | 560,752 | 557,920–562,784 |
+
+With one logical CPU, 297,168 PPS is the measured rate for the **entire sender and receiver workload**. The fixture serializes, seals, sends, receives, authenticates and checks the records inside the same affinity mask. An isolated receiver would require a load generator outside that mask and separate receiver accounting. The two-logical-CPU ranges overlap. The topology labels come from the guest's `lscpu -e=CPU,CORE,SOCKET`. Physical host scheduling remains under the hypervisor.
+
+All nine receivers observed every admitted record by the end of the drain. The sampled Linux UDP receive-buffer error counter increased by zero in each trial. The in-window table above excludes deliveries during the drain. [Nine trial records with admissions, observations and CPU time](measurements/2026-12-03-protected-cpu-affinity.csv)
+
+```sh
+for cpus in 0 0,1 0,2; do
+  LP2LN_LOCAL_PAIRS=1 taskset -c "$cpus" cargo test --locked --release \
+    -p lp2ln-core-v2 --features packet-trace,loopback-dataplane \
+    --test flow_realtime local_rate::protected_udp_rate -- --ignored --nocapture
+done
+```
