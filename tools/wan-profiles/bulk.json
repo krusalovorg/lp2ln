@@ -1,0 +1,17 @@
+{
+  "peers": 1,
+  "flows_per_peer": 1,
+  "duration_s": 10,
+  "rounds": 1,
+  "duplex": true,
+  "rekey_s": null,
+  "workloads": [
+    {
+      "payload_bytes": 120,
+      "target_pps": 0,
+      "burst": 1,
+      "deadline_ms": 250,
+      "stream_bytes": 16777216
+    }
+  ]
+}

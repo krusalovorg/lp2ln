@@ -2075,6 +2075,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lp2ln-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "lp2ln-core-v2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "lp2ln-content"
 version = "0.1.0"
 dependencies = [
