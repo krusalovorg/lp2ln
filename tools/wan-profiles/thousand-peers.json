@@ -1,0 +1,11 @@
+{
+  "peers": 1000,
+  "flows_per_peer": 1,
+  "duration_s": 5,
+  "rounds": 1,
+  "duplex": false,
+  "setup_timeout_s": 240,
+  "workloads": [
+    { "payload_bytes": 60, "target_pps": 1, "burst": 1, "deadline_ms": 500 }
+  ]
+}
