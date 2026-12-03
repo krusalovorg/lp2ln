@@ -1,5 +1,7 @@
 # Real-Time Architecture
 
+The [WAN Flow implementation](WAN_DATAPLANE.md) describes the additive stream, batch, queue and route APIs built on the direct preview below.
+
 The compatibility baseline is Core `65925aaf`, the Android git dependency. The legacy `Packet` postcard layout, existing protocol IDs and app entry points define the wire that interoperating deployments already use.
 
 ## Current ingress and egress

@@ -104,7 +104,7 @@ async fn protected_udp_rate() {
         active / SECONDS
     );
     drop(send_flows);
-    for mut node in nodes {
+    for node in nodes {
         node.stop().await.unwrap();
     }
 }
