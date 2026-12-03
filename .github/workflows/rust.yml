@@ -44,4 +44,4 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: test
-        run: cargo test --locked --workspace --features lp2ln-core-v2/packet-trace
+        run: cargo test --locked --workspace --features lp2ln-core-v2/packet-trace,lp2ln-core-v2/loopback-dataplane

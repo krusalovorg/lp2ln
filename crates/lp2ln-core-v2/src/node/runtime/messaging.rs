@@ -36,6 +36,19 @@ impl NodeRuntime {
         addr: SocketAddr,
         protocol: u16,
     ) -> Result<crate::flow::Flow> {
+        self.open_direct_flow(peer, addr, protocol, crate::flow::RoutingPolicy::DirectOnly)
+            .await
+    }
+
+    /// Validates the selected direct candidate before any dial or route update.
+    pub async fn open_direct_flow(
+        &self,
+        peer: &PeerId,
+        addr: SocketAddr,
+        protocol: u16,
+        policy: crate::flow::RoutingPolicy,
+    ) -> Result<crate::flow::Flow> {
+        policy.select(&[crate::flow::RouteKind::Direct])?;
         let router = self.router.as_ref().ok_or(crate::flow::FlowError::Closed)?;
         let flow = self
             .realtime_transport()?

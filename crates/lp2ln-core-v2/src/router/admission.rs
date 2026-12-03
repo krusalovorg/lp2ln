@@ -118,6 +118,14 @@ impl std::fmt::Display for IngressAdmissionError {
 impl std::error::Error for IngressAdmissionError {}
 
 impl IngressBudget {
+    pub(crate) fn flow_queue(self: &Arc<Self>, peer: &str, bytes: usize) -> Option<IngressPermit> {
+        let scope = Scope {
+            peer: Some(peer.into()),
+            ..Scope::default()
+        };
+        self.try_acquire(Pool::Native, &scope, bytes)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Usage> {
         match self.usage.try_lock() {
             Ok(usage) => usage,

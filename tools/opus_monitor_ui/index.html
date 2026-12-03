@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Монитор Opus · LP2LN</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/monitor.css">
+  <script defer src="/monitor.js"></script>
+</head>
+<body>
+<header class="mast"><div class="wrap mast-inner">
+  <strong class="brand">LP2LN</strong><span class="mast-name">Монитор транспорта</span>
+  <span class="status" id="status" role="status">Подключение</span>
+</div></header>
+<main class="wrap">
+  <div class="heading"><div><h1>Монитор Opus</h1>
+    <p id="topology">Локальная репетиция</p>
+    <p class="route" aria-label="Настроенный маршрут">
+      <span id="route-pc">Узел A</span><i></i><span><span id="route-via">Локальный</span> <small>relay</small></span><i></i><span id="route-riga">Узел B</span>
+    </p></div>
+    <div class="duration"><span>Время теста</span><strong id="duration">—</strong></div>
+  </div>
+  <div class="direction" role="group" aria-label="Направление передачи">
+    <button id="pc" aria-pressed="true">Узел A → Узел B</button>
+    <button id="riga" aria-pressed="false">Узел B → Узел A</button>
+  </div>
+  <p id="notice" class="notice" role="status" hidden></p>
+  <div class="overview">
+    <section class="chart-panel" aria-label="График трафика Opus">
+      <div class="chart-head"><h2>Трафик Opus</h2><div class="units" role="group" aria-label="Единицы графика">
+        <button id="pps" aria-pressed="true">Пакеты/с</button><button id="kbps" aria-pressed="false">кбит/с</button>
+      </div></div>
+      <div class="chart-values">
+        <div><span class="legend tx"><b></b><span id="tx-label">Отправка · Узел A</span></span><p><strong id="tx-value">—</strong> <small class="metric-unit">пак/с</small></p><span id="tx-sub">— кбит/с</span></div>
+        <div><span class="legend rx"><b></b><span id="rx-label">Приём · Узел B</span></span><p><strong id="rx-value">—</strong> <small class="metric-unit">пак/с</small></p><span id="rx-sub">— кбит/с</span></div>
+      </div>
+      <div class="plot"><canvas id="chart" role="img" aria-label="Отправка и приём за последние 60 секунд"></canvas>
+      <div id="chart-empty">Ожидаем два замера для расчёта скорости</div></div>
+      <p class="caption">Время от старта каждой стороны · последние 60 с</p>
+    </section>
+    <aside class="quality"><h2>Приём и декодирование</h2>
+      <div class="quality-row"><div><span>Потеря доставки</span><p id="loss-note">Ожидается сверка</p></div><strong id="loss">—</strong></div>
+      <div class="quality-row"><div><span>Джиттер</span><p>На стороне приёма</p></div><strong id="jitter">—</strong></div>
+      <div class="quality-row"><div><span>Декодировано</span><p>Кадры из полученных пакетов</p></div><strong id="decoded">—</strong></div>
+      <div class="quality-row"><div><span>Маскировка потерь</span><p>Кадры PLC</p></div><strong id="plc">—</strong></div>
+    </aside>
+  </div>
+  <section class="counters"><h2>Счётчики направления</h2><dl>
+    <div><dt>Отправлено</dt><dd id="sent">—</dd></div>
+    <div><dt>Принято уникальных</dt><dd id="received">—</dd></div>
+    <div><dt>Пропуски номеров <small>предварительно</small></dt><dd id="gaps">—</dd></div>
+    <div><dt>Вне порядка</dt><dd id="reordered">—</dd></div>
+    <div><dt>Дубликаты</dt><dd id="duplicates">—</dd></div>
+    <div><dt>Опоздали</dt><dd id="late">—</dd></div>
+  </dl><p id="signal" class="signal" hidden></p></section>
+  <footer><span><b id="footer-pc">Узел A</b> <span id="pc-state">—</span></span><span><b id="footer-riga">Узел B</b> <span id="riga-state">—</span></span></footer>
+</main></body></html>

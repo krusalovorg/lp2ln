@@ -1,4 +1,6 @@
 //! Direct one-to-one voice profile. Each invitation owns a fresh authenticated Flow.
+pub mod circuit_probe;
+
 use anyhow::{Result, anyhow, ensure};
 use lp2ln_core_v2::flow::{FlowControl, FlowId, FlowSender};
 use opus::{Application, Bitrate, Channels, Decoder, Encoder};
@@ -65,9 +67,20 @@ impl Capture {
     pub fn new() -> Result<Self> {
         let mut encoder = Encoder::new(RATE, Channels::Mono, Application::Voip)?;
         encoder.set_bitrate(Bitrate::Bits(24_000))?;
+        encoder.set_dtx(false)?;
         Ok(Self { encoder, seq: 0 })
     }
     pub fn offer(&mut self, tx: &FlowSender, pcm: &[i16; FRAME], captured: Instant) -> Result<()> {
+        self.offer_counted(tx, pcm, captured, |_| ()).map(|_| ())
+    }
+
+    fn offer_counted(
+        &mut self,
+        tx: &FlowSender,
+        pcm: &[i16; FRAME],
+        captured: Instant,
+        admitted: impl FnOnce(&[u8]),
+    ) -> Result<usize> {
         let mut packet = [0; 8 + MAX_OPUS];
         let limit = packet.len().min(tx.max_payload());
         ensure!(limit > 8, "path MTU");
@@ -78,7 +91,8 @@ impl Capture {
             .ok_or(anyhow!("sequence exhausted"))?;
         let n = self.encoder.encode(pcm, &mut packet[8..limit])?;
         tx.try_send(&packet[..8 + n], captured + MAX_AGE)?;
-        Ok(())
+        admitted(&packet[..8 + n]);
+        Ok(n)
     }
 }
 
@@ -170,10 +184,10 @@ impl Playout {
             self.next = self.pending.keys().next().copied();
         }
         let mut seq = self.next.unwrap();
-        if let Some((&first, _)) = self.pending.first_key_value() {
-            if first.saturating_sub(seq) > MAX_DEPTH as u64 {
-                seq = first;
-            }
+        if let Some((&first, _)) = self.pending.first_key_value()
+            && first.saturating_sub(seq) > MAX_DEPTH as u64
+        {
+            seq = first;
         }
         self.next = Some(seq + 1);
         if let Some((_, frame)) = self.pending.remove(&seq) {

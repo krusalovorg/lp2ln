@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
+#[path = "streams.rs"]
+pub(super) mod streams;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,7 +30,7 @@ const SYNC_LIFETIME: Duration = Duration::from_secs(300);
 const MAX_PAYLOAD: usize = 4096;
 const MAX_INCOMING_ITEMS: usize = 128;
 const MAX_INCOMING_BYTES: usize = 256 * 1024;
-const PACKETS_PER_SEC: f64 = 10_000.0;
+pub(crate) const DEFAULT_FLOW_PPS: u32 = 10_000;
 const BURST: f64 = 32.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +51,43 @@ impl std::fmt::Display for FlowError {
     }
 }
 impl std::error::Error for FlowError {}
+
+/// Maximum immediate submission or handoff. A batch never waits to fill.
+pub const MAX_DATAGRAM_BATCH: usize = 32;
+
+/// A batch can race path closure, a path MTU change or a record deadline.
+/// Only the suffix starting at `admitted` is eligible for a new offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowBatchError {
+    pub admitted: usize,
+    pub cause: FlowError,
+}
+
+impl From<FlowError> for FlowBatchError {
+    fn from(cause: FlowError) -> Self {
+        Self { admitted: 0, cause }
+    }
+}
+
+impl std::fmt::Display for FlowBatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} after {} admissions", self.cause, self.admitted)
+    }
+}
+
+impl std::error::Error for FlowBatchError {}
+
+struct BatchCiphertext {
+    wire: Vec<u8>,
+    // A one-byte tail slice retained by Quinn still owns the entire allocation.
+    _credit: IngressPermit,
+}
+
+impl AsRef<[u8]> for BatchCiphertext {
+    fn as_ref(&self) -> &[u8] {
+        &self.wire
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlowCapabilities {
@@ -80,6 +119,8 @@ pub struct FlowMetrics {
 
 #[derive(Default)]
 struct Counters {
+    epoch_rejections: AtomicU64,
+    authentication_failures: AtomicU64,
     transport_admitted: AtomicU64,
     authenticated: AtomicU64,
     delivered: AtomicU64,
@@ -167,6 +208,16 @@ impl ClockBound {
     }
 }
 
+// Convert an authenticated sender expiry into a conservative deadline on
+// this host, also allowing 400 ppm drift over the remaining lease.
+fn local_handoff_deadline(observed: Instant, upper: u64, expiry: u64) -> Option<Instant> {
+    if expiry <= upper {
+        return None;
+    }
+    let remain = (expiry - upper).min(MAX_TTL.as_micros() as u64) * 2500 / 2501;
+    Some(observed + Duration::from_micros(remain))
+}
+
 fn unpack_times<const N: usize>(data: &[u8]) -> Result<[u64; N]> {
     ensure!(data.len() == N * 8, "wrong clock confirmation size");
     Ok(std::array::from_fn(|i| {
@@ -247,15 +298,21 @@ struct Pacer {
 }
 
 impl Pacer {
-    fn take(&mut self, now: Instant) -> bool {
-        self.take_many(now, 1, PACKETS_PER_SEC)
+    fn take_many(&mut self, now: Instant, count: usize, packets_per_second: f64) -> bool {
+        self.take_burst(now, count, packets_per_second, BURST)
     }
 
-    fn take_many(&mut self, now: Instant, count: usize, packets_per_second: f64) -> bool {
+    fn take_burst(
+        &mut self,
+        now: Instant,
+        count: usize,
+        packets_per_second: f64,
+        burst: f64,
+    ) -> bool {
         let cost = count as f64;
         self.tokens = (self.tokens
             + now.duration_since(self.time).as_secs_f64() * packets_per_second)
-            .min(BURST);
+            .min(burst);
         self.time = now;
         if self.tokens < cost {
             false
@@ -273,6 +330,10 @@ struct Live {
 }
 
 struct FlowShared {
+    transition: EpochTransition,
+    packets_per_second: u32,
+    circuit_hop: Option<(FlowSender, usize)>,
+    tasks: TaskTracker,
     #[cfg(all(target_os = "linux", feature = "loopback-dataplane"))]
     local_mode: std::sync::atomic::AtomicBool,
     connection: quinn::Connection,
@@ -286,6 +347,13 @@ struct FlowShared {
 }
 
 impl FlowShared {
+    fn transmit(&self, record: Bytes, deadline: Instant) -> Result<(), FlowError> {
+        match &self.circuit_hop {
+            Some((hop, _)) => hop.try_send(&record, deadline),
+            None => self.connection.send_datagram(record).map_err(send_error),
+        }
+    }
+
     fn path_valid(&self) -> bool {
         self.connection.remote_address() == self.link.remote
             && !self.closed.is_cancelled()
@@ -312,16 +380,170 @@ impl FlowShared {
 #[derive(Clone)]
 pub struct FlowSender(Arc<FlowShared>);
 
+/// Subsets of the historical aggregate invalid-record counter on WAN Flows.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct FlowSecurityMetrics {
+    pub epoch_rejections: u64,
+    pub authentication_failures: u64,
+}
+
+/// UDP traffic observed by the connection, including control, ACKs and MTU probes.
+/// Payload bytes exclude UDP, IP and link headers. Take deltas between snapshots.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct FlowUdpStats {
+    pub rx_datagrams: u64,
+    pub tx_datagrams: u64,
+    pub rx_payload_bytes: u64,
+    pub tx_payload_bytes: u64,
+    pub tx_io_operations: u64,
+    pub path_mtu: u16,
+    pub congestion_window_bytes: u64,
+    pub lost_quic_packets: u64,
+}
+
 impl FlowSender {
+    pub fn security_metrics(&self) -> FlowSecurityMetrics {
+        FlowSecurityMetrics {
+            epoch_rejections: self.0.metrics.epoch_rejections.load(Ordering::Relaxed),
+            authentication_failures: self
+                .0
+                .metrics
+                .authentication_failures
+                .load(Ordering::Relaxed),
+        }
+    }
+
+    pub(super) fn reserve_queue(&self, bytes: usize) -> Option<IngressPermit> {
+        self.0.budget.flow_queue(self.0.link.peer.as_str(), bytes)
+    }
+
+    pub fn udp_stats(&self) -> FlowUdpStats {
+        let stats = self.0.connection.stats();
+        FlowUdpStats {
+            rx_datagrams: stats.udp_rx.datagrams,
+            tx_datagrams: stats.udp_tx.datagrams,
+            rx_payload_bytes: stats.udp_rx.bytes,
+            tx_payload_bytes: stats.udp_tx.bytes,
+            tx_io_operations: stats.udp_tx.ios,
+            path_mtu: stats.path.current_mtu,
+            congestion_window_bytes: stats.path.cwnd,
+            lost_quic_packets: stats.path.lost_packets,
+        }
+    }
+
+    /// Submit up to 32 immediately available application datagrams. Each is one
+    /// existing Noise record in one QUIC DATAGRAM and has an independent deadline.
+    /// The active QUIC path controls MTU, congestion, pacing and OS segmentation.
+    /// Success counts local admissions. Physical UDP packets and remote deliveries
+    /// must be measured independently.
+    pub fn try_send_batch(&self, records: &[(&[u8], Instant)]) -> Result<usize, FlowBatchError> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        if let [(data, deadline)] = records {
+            return self
+                .try_send(data, *deadline)
+                .map(|()| 1)
+                .map_err(Into::into);
+        }
+        if records.len() > MAX_DATAGRAM_BATCH {
+            return Err(FlowError::TooLarge.into());
+        }
+        let shared = &self.0;
+        shared.close_on_path_change()?;
+        let max_payload = self.max_payload();
+        let mut state = shared.live.lock().unwrap();
+        let live = state.as_mut().ok_or(FlowError::Closed)?;
+        #[cfg(all(target_os = "linux", feature = "loopback-dataplane"))]
+        if shared.local_mode.load(Ordering::Acquire) {
+            return Err(FlowError::Unsupported.into());
+        }
+        let now = Instant::now();
+        live.bound.peer_upper_at(&shared.clock, now)?;
+        let mut total = 0;
+        for &(data, deadline) in records {
+            if data.is_empty() || data.len() > max_payload {
+                return Err(FlowError::TooLarge.into());
+            }
+            if deadline <= now || deadline.duration_since(now) > MAX_TTL {
+                shared.metrics.expired.fetch_add(1, Ordering::Relaxed);
+                return Err(FlowError::Expired.into());
+            }
+            total += OVERHEAD + data.len();
+        }
+        if shared.connection.datagram_send_buffer_space() < total {
+            shared
+                .metrics
+                .overloaded
+                .fetch_add(records.len() as u64, Ordering::Relaxed);
+            return Err(FlowError::QueueFull.into());
+        }
+        if !live
+            .pacer
+            .take_many(now, records.len(), f64::from(shared.packets_per_second))
+        {
+            shared
+                .metrics
+                .paced
+                .fetch_add(records.len() as u64, Ordering::Relaxed);
+            return Err(FlowError::Paced.into());
+        }
+        let credit = shared.budget.wire(total + 256).ok_or_else(|| {
+            shared
+                .metrics
+                .overloaded
+                .fetch_add(records.len() as u64, Ordering::Relaxed);
+            FlowError::QueueFull
+        })?;
+        let mut wire = vec![0; total];
+        let mut rest = &mut wire[..];
+        for &(data, deadline) in records {
+            let (record, tail) = rest.split_at_mut(OVERHEAD + data.len());
+            live.keys
+                .current
+                .seal_into(KIND_DATA, shared.clock.timestamp(deadline), data, record)
+                .map_err(|_| FlowError::Transport)?;
+            rest = tail;
+        }
+        let mut slab = Bytes::from_owner(BatchCiphertext {
+            wire,
+            _credit: credit,
+        });
+        for (admitted, &(data, deadline)) in records.iter().enumerate() {
+            let record = slab.split_to(OVERHEAD + data.len());
+            let result = if Instant::now() >= deadline {
+                shared.metrics.expired.fetch_add(1, Ordering::Relaxed);
+                Err(FlowError::Expired)
+            } else {
+                shared.transmit(record, deadline)
+            };
+            if let Err(cause) = result {
+                shared
+                    .metrics
+                    .transport_admitted
+                    .fetch_add(admitted as u64, Ordering::Relaxed);
+                return Err(FlowBatchError { admitted, cause });
+            }
+        }
+        shared
+            .metrics
+            .transport_admitted
+            .fetch_add(records.len() as u64, Ordering::Relaxed);
+        Ok(records.len())
+    }
+
     pub fn rtt(&self) -> Duration {
         self.0.connection.rtt()
     }
 
     pub fn max_payload(&self) -> usize {
         self.0
-            .connection
-            .max_datagram_size()
-            .unwrap_or_default()
+            .circuit_hop
+            .as_ref()
+            .map_or_else(
+                || self.0.connection.max_datagram_size().unwrap_or_default(),
+                |(hop, mtu)| hop.max_payload().min(*mtu),
+            )
             .saturating_sub(OVERHEAD)
             .min(MAX_PAYLOAD)
     }
@@ -347,7 +569,10 @@ impl FlowSender {
         }
         let now = Instant::now();
         live.bound.peer_upper_at(&shared.clock, now)?;
-        if !live.pacer.take(now) {
+        if !live
+            .pacer
+            .take_many(now, 1, f64::from(shared.packets_per_second))
+        {
             shared.metrics.paced.fetch_add(1, Ordering::Relaxed);
             return Err(FlowError::Paced);
         }
@@ -371,14 +596,7 @@ impl FlowSender {
             shared.metrics.expired.fetch_add(1, Ordering::Relaxed);
             return Err(FlowError::Expired);
         }
-        shared
-            .connection
-            .send_datagram(Bytes::from(record))
-            .map_err(|error| match error {
-                quinn::SendDatagramError::TooLarge => FlowError::TooLarge,
-                quinn::SendDatagramError::ConnectionLost(_) => FlowError::Closed,
-                _ => FlowError::Transport,
-            })?;
+        shared.transmit(Bytes::from(record), deadline)?;
         shared
             .metrics
             .transport_admitted
@@ -388,6 +606,14 @@ impl FlowSender {
 
     pub fn metrics(&self) -> FlowMetrics {
         self.0.metrics.snapshot()
+    }
+}
+
+fn send_error(error: quinn::SendDatagramError) -> FlowError {
+    match error {
+        quinn::SendDatagramError::TooLarge => FlowError::TooLarge,
+        quinn::SendDatagramError::ConnectionLost(_) => FlowError::Closed,
+        _ => FlowError::Transport,
     }
 }
 
@@ -420,6 +646,8 @@ enum Command {
 }
 
 pub struct Flow {
+    isolated_relay_hop: bool,
+    identity: Arc<NodeKeypair>,
     id: FlowId,
     protocol: u16,
     role: Role,
@@ -451,46 +679,84 @@ impl Flow {
     /// Local monotonic expiry at application handoff. Consumers that buffer
     /// payloads can keep enforcing the authenticated sender's original TTL.
     pub async fn recv_with_deadline(&mut self) -> Result<(Bytes, Instant), FlowError> {
+        let mut item = None;
+        self.receive_ready(1, |bytes, deadline| item = Some((bytes, deadline)))
+            .await?;
+        Ok(item.expect("receive_ready handed off one datagram"))
+    }
+
+    /// Replace the caller's batch with up to `limit` unexpired, authenticated
+    /// datagrams. Wait only when the queue has no fresh datagram. The original
+    /// local expiration accompanies every payload even when the caller buffers it.
+    pub async fn recv_batch(
+        &mut self,
+        out: &mut Vec<(Bytes, Instant)>,
+        limit: usize,
+    ) -> Result<usize, FlowError> {
+        out.clear();
+        if !(1..=MAX_DATAGRAM_BATCH).contains(&limit) {
+            return Err(FlowError::TooLarge);
+        }
+        self.receive_ready(limit, |bytes, deadline| out.push((bytes, deadline)))
+            .await
+    }
+
+    async fn receive_ready(
+        &mut self,
+        limit: usize,
+        mut handoff: impl FnMut(Bytes, Instant),
+    ) -> Result<usize, FlowError> {
         let shared = &self.sender.0;
         loop {
-            let item = loop {
-                if shared.closed.is_cancelled() {
-                    return Err(FlowError::Closed);
-                }
-                let item = shared.incoming.items.lock().unwrap().pop_front();
-                if let Some(item) = item {
-                    break item;
-                }
-                // A Flow has exactly one consumer. notify_one stores a permit if
-                // a producer pushes after the empty check and before this await.
-                tokio::select! {
-                    _ = shared.closed.cancelled() => return Err(FlowError::Closed),
-                    _ = shared.incoming.ready.notified() => {}
-                }
-            };
-            let (observed, upper) = {
+            if shared.closed.is_cancelled() {
+                return Err(FlowError::Closed);
+            }
+            {
                 let state = shared.live.lock().unwrap();
                 let live = state.as_ref().ok_or(FlowError::Closed)?;
-                let observed = Instant::now();
-                (observed, live.bound.peer_upper_at(&shared.clock, observed)?)
-            };
-            if upper >= item.expiry {
-                shared.metrics.expired.fetch_add(1, Ordering::Relaxed);
-                continue;
+                let mut queue = shared.incoming.items.lock().unwrap();
+                if !queue.is_empty() {
+                    let observed = Instant::now();
+                    let upper = live.bound.peer_upper_at(&shared.clock, observed)?;
+                    let mut delivered = 0;
+                    let mut age_total = 0;
+                    let mut age_max = 0;
+                    while delivered < limit {
+                        let Some(item) = queue.pop_front() else { break };
+                        let Some(deadline) = local_handoff_deadline(observed, upper, item.expiry)
+                        else {
+                            shared.metrics.expired.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+                        let age = observed.duration_since(item.admitted).as_micros() as u64;
+                        age_total += age;
+                        age_max = age_max.max(age);
+                        handoff(item.bytes, deadline);
+                        delivered += 1;
+                    }
+                    if delivered > 0 {
+                        shared
+                            .metrics
+                            .queue_age_us_total
+                            .fetch_add(age_total, Ordering::Relaxed);
+                        shared
+                            .metrics
+                            .queue_age_us_max
+                            .fetch_max(age_max, Ordering::Relaxed);
+                        shared
+                            .metrics
+                            .delivered
+                            .fetch_add(delivered as u64, Ordering::Relaxed);
+                        return Ok(delivered);
+                    }
+                }
             }
-            let age = observed.duration_since(item.admitted).as_micros() as u64;
-            shared
-                .metrics
-                .queue_age_us_total
-                .fetch_add(age, Ordering::Relaxed);
-            shared
-                .metrics
-                .queue_age_us_max
-                .fetch_max(age, Ordering::Relaxed);
-            shared.metrics.delivered.fetch_add(1, Ordering::Relaxed);
-            // Same 400 ppm relative clock drift allowance used at calibration.
-            let remain = (item.expiry - upper) * 2500 / 2501;
-            return Ok((item.bytes, observed + Duration::from_micros(remain)));
+            // A Flow has one consumer. notify_one retains a permit across the
+            // empty check and await, including when a whole batch was expired.
+            tokio::select! {
+                _ = shared.closed.cancelled() => return Err(FlowError::Closed),
+                _ = shared.incoming.ready.notified() => {}
+            }
         }
     }
 
@@ -549,6 +815,7 @@ impl Drop for Flow {
 }
 
 pub(crate) struct FlowLifetime {
+    pub(crate) packets_per_second: u32,
     pub(crate) budget: Arc<IngressBudget>,
     pub(crate) native: Option<IngressPermit>,
     pub(crate) pre_auth: Option<IngressPermit>,
@@ -623,7 +890,73 @@ pub(crate) async fn establish(
     };
     drop(lifetime.pre_auth.take());
     let closed = lifetime.end.child_token();
+    Ok(start_flow(
+        Established {
+            control,
+            binding,
+            keys,
+            bound,
+            clock,
+            identity,
+        },
+        FlowPath {
+            connection,
+            closed,
+            budget: lifetime.budget,
+            tasks: lifetime.tasks,
+            carrier: None,
+            packets_per_second: lifetime.packets_per_second,
+        },
+        (
+            endpoint,
+            lifetime.native,
+            lifetime.slots,
+            peer_permit,
+            scratch_credit,
+        ),
+    ))
+}
+
+struct Established {
+    control: ControlStream,
+    binding: EndpointBinding,
+    keys: RecordKeys,
+    bound: ClockBound,
+    clock: Clock,
+    identity: Arc<NodeKeypair>,
+}
+
+struct FlowPath {
+    packets_per_second: u32,
+    connection: quinn::Connection,
+    closed: CancellationToken,
+    budget: Arc<IngressBudget>,
+    tasks: TaskTracker,
+    carrier: Option<(Flow, usize)>,
+}
+
+fn start_flow(established: Established, path: FlowPath, reservations: impl Send + 'static) -> Flow {
+    let Established {
+        control,
+        binding,
+        keys,
+        bound,
+        clock,
+        identity,
+    } = established;
+    let FlowPath {
+        connection,
+        closed,
+        budget,
+        tasks,
+        carrier,
+        packets_per_second,
+    } = path;
     let shared = Arc::new(FlowShared {
+        transition: EpochTransition::new(),
+        packets_per_second,
+        tasks: tasks.clone(),
+        circuit_hop: carrier.as_ref().map(|(hop, mtu)| (hop.sender(), *mtu)),
         #[cfg(all(target_os = "linux", feature = "loopback-dataplane"))]
         local_mode: false.into(),
         link: FlowLink {
@@ -647,7 +980,7 @@ pub(crate) async fn establish(
             },
         })),
         metrics: Counters::default(),
-        budget: lifetime.budget.clone(),
+        budget,
         incoming: ReceiveQueue::default(),
     });
     let (commands, controls) = mpsc::channel(1);
@@ -655,18 +988,12 @@ pub(crate) async fn establish(
     let id = binding.id;
     let protocol = binding.protocol;
     let role = binding.role;
-    let tracker = lifetime.tasks.clone();
-    tracker.spawn(async move {
-        let _lifetime = (
-            endpoint,
-            lifetime.native,
-            lifetime.slots,
-            peer_permit,
-            scratch_credit,
-        );
+    let stream_identity = identity.clone();
+    tasks.spawn(async move {
+        let _reservations = reservations;
         let control_shared = task_shared.clone();
         let control_task = control_loop(control_shared, control, identity, binding, controls);
-        let receive_task = receive_loop(&task_shared);
+        let receive_task = receive_loop(&task_shared, carrier.map(|(hop, _)| hop));
         tokio::select! {
             _ = task_shared.closed.cancelled() => {}
             _ = task_shared.connection.closed() => {}
@@ -675,17 +1002,83 @@ pub(crate) async fn establish(
         }
         task_shared.stop();
     });
-    Ok(Flow {
+    Flow {
+        isolated_relay_hop: false,
+        identity: stream_identity,
         id,
         protocol,
         role,
         sender: FlowSender(shared),
         commands,
-    })
+    }
 }
 
-async fn receive_loop(shared: &FlowShared) -> Result<()> {
+// A peer may emit the new epoch immediately after writing its last confirmation
+// on the ordered stream. Its DATAGRAM can overtake that confirmation on any WAN
+// path. Only an old-key-authorized, freshly authenticated Noise exchange arms
+// this gate. A peer-supplied outer epoch cannot arm it or select arbitrary keys.
+pub(super) struct EpochTransition {
+    pending: AtomicU32,
+    installed: tokio::sync::watch::Sender<u32>,
+}
+
+impl EpochTransition {
+    pub(super) fn new() -> Self {
+        Self {
+            pending: AtomicU32::new(0),
+            installed: tokio::sync::watch::Sender::new(0),
+        }
+    }
+
+    pub(super) fn arm(&self, epoch: u32) {
+        self.pending.store(epoch, Ordering::Release);
+    }
+
+    pub(super) fn installed(&self, epoch: u32) {
+        self.installed.send_replace(epoch);
+        self.pending.store(0, Ordering::Release);
+    }
+
+    pub(super) fn candidate(&self, wire: &[u8]) -> Option<u32> {
+        let pending = self.pending.load(Ordering::Acquire);
+        if pending == 0 || !(OVERHEAD + 1..=OVERHEAD + MAX_PAYLOAD).contains(&wire.len()) {
+            return None;
+        }
+        (wire[..4] == pending.to_be_bytes()).then_some(pending)
+    }
+
+    pub(super) async fn wait(
+        &self,
+        epoch: u32,
+        stop: &CancellationToken,
+    ) -> Result<bool, FlowError> {
+        // subscribe() observes a completed install even if the gate changed
+        // between reading the prefix and reaching this point.
+        let mut installed = self.installed.subscribe();
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err(FlowError::Closed),
+            result = tokio::time::timeout(MAX_TTL, installed.wait_for(|&current| current >= epoch)) => Ok(matches!(result, Ok(Ok(_)))),
+        }
+    }
+}
+
+async fn read_datagram(shared: &FlowShared, hop: &mut Option<Flow>) -> Result<Bytes> {
+    match hop {
+        Some(hop) => Ok(hop.recv().await?),
+        None => Ok(shared.connection.read_datagram().await?),
+    }
+}
+
+async fn receive_loop(shared: &FlowShared, mut hop: Option<Flow>) -> Result<()> {
     let flow_budget = Arc::new(tokio::sync::Semaphore::new(MAX_INCOMING_BYTES));
+    // The pinned hop is already authenticated. Meter work before taking the
+    // shared allocation budget or decrypting the endpoint record. A queue-sized
+    // burst accommodates network coalescing on a variable-delay path.
+    let mut ingress_rate = Pacer {
+        time: Instant::now(),
+        tokens: MAX_INCOMING_ITEMS as f64,
+    };
     #[cfg(all(target_os = "linux", feature = "loopback-dataplane"))]
     let mut path_activity = (Instant::now(), (0u64, 0u64));
     let mut retire = tokio::time::interval(Duration::from_millis(40));
@@ -720,7 +1113,7 @@ async fn receive_loop(shared: &FlowShared) -> Result<()> {
                 shared.close_on_path_change()?;
                 continue;
             }
-            result = shared.connection.read_datagram() => result?,
+            result = read_datagram(shared, &mut hop) => result?,
         };
         received_since_yield += 1;
         #[cfg(all(target_os = "linux", feature = "loopback-dataplane"))]
@@ -728,67 +1121,114 @@ async fn receive_loop(shared: &FlowShared) -> Result<()> {
             continue;
         }
         shared.close_on_path_change()?;
-        let Some(mut node) = shared.budget.wire(3 * wire.len() + 256) else {
+        if !ingress_rate.take_burst(
+            Instant::now(),
+            1,
+            f64::from(shared.packets_per_second),
+            MAX_INCOMING_ITEMS as f64,
+        ) {
+            shared.metrics.overloaded.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let Some(node) = shared.budget.wire(3 * wire.len() + 256) else {
             shared.metrics.overloaded.fetch_add(1, Ordering::Relaxed);
             continue;
         };
-        let (upper, record) = {
-            let mut slot = shared.live.lock().unwrap();
-            let live = slot.as_mut().ok_or(FlowError::Closed)?;
-            let now = Instant::now();
-            (
-                live.bound.peer_upper_at(&shared.clock, now)?,
-                live.keys.open_data(&wire, now),
-            )
-        };
-        let (expiry, data) = match record {
-            Ok(msg) => msg,
-            Err(error) => {
-                let counter = if error == RecordError::Replay {
-                    &shared.metrics.replay
-                } else {
-                    &shared.metrics.invalid
-                };
-                counter.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-        };
-        drop(wire);
-        shared.metrics.authenticated.fetch_add(1, Ordering::Relaxed);
-        if expiry <= upper {
-            shared.metrics.expired.fetch_add(1, Ordering::Relaxed);
-            continue;
-        }
-        if expiry > upper.saturating_add(MAX_TTL.as_micros() as u64) {
+        // One receive owner and one charged ciphertext. No decoded plaintext
+        // or per-peer pending list exists here. Recheck AEAD, replay and the
+        // original authenticated expiration after installation.
+        if let Some(epoch) = shared.transition.candidate(&wire)
+            && !shared.transition.wait(epoch, &shared.closed).await?
+        {
+            shared
+                .metrics
+                .epoch_rejections
+                .fetch_add(1, Ordering::Relaxed);
             shared.metrics.invalid.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        let charge = data.capacity() + 256;
-        let Ok(flow) = flow_budget.clone().try_acquire_many_owned(charge as u32) else {
-            shared.metrics.overloaded.fetch_add(1, Ordering::Relaxed);
-            continue;
+        let record = {
+            let mut slot = shared.live.lock().unwrap();
+            let live = slot.as_mut().ok_or(FlowError::Closed)?;
+            let now = Instant::now();
+            let upper = live.bound.peer_upper_at(&shared.clock, now)?;
+            live.keys
+                .with_record(KIND_DATA, &wire, now, |expiry, payload| {
+                    enqueue_authenticated(shared, &flow_budget, node, upper, expiry, payload);
+                })
         };
-        node.shrink(charge);
-        let mut items = shared.incoming.items.lock().unwrap();
-        if shared.closed.is_cancelled() {
-            return Ok(());
-        }
-        if items.len() >= MAX_INCOMING_ITEMS {
-            shared.metrics.overloaded.fetch_add(1, Ordering::Relaxed);
-        } else {
-            let wake_consumer = items.is_empty();
-            items.push_back(Received {
-                admitted: Instant::now(),
-                expiry,
-                bytes: Bytes::from(data),
-                _node: node,
-                _flow: flow,
-            });
-            drop(items);
-            if wake_consumer {
-                shared.incoming.ready.notify_one();
+        if let Err(error) = record {
+            match error {
+                RecordError::Epoch => {
+                    shared
+                        .metrics
+                        .epoch_rejections
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                RecordError::Authentication => {
+                    shared
+                        .metrics
+                        .authentication_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
             }
+            let counter = if error == RecordError::Replay {
+                &shared.metrics.replay
+            } else {
+                &shared.metrics.invalid
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+fn enqueue_authenticated(
+    shared: &FlowShared,
+    flow_budget: &Arc<tokio::sync::Semaphore>,
+    mut node: IngressPermit,
+    upper: u64,
+    expiry: u64,
+    payload: &[u8],
+) {
+    shared.metrics.authenticated.fetch_add(1, Ordering::Relaxed);
+    if expiry <= upper {
+        shared.metrics.expired.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if !(1..=MAX_PAYLOAD).contains(&payload.len())
+        || expiry > upper.saturating_add(MAX_TTL.as_micros() as u64)
+    {
+        shared.metrics.invalid.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let mut items = shared.incoming.items.lock().unwrap();
+    if shared.closed.is_cancelled() {
+        return;
+    }
+    if items.len() >= MAX_INCOMING_ITEMS {
+        shared.metrics.overloaded.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let charge = payload.len() + 256;
+    let Ok(flow) = flow_budget.clone().try_acquire_many_owned(charge as u32) else {
+        shared.metrics.overloaded.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    // Allocate retained plaintext only after replay, expiry and both queue limits.
+    let wake = items.is_empty();
+    let bytes = Bytes::copy_from_slice(payload);
+    node.shrink(charge);
+    items.push_back(Received {
+        admitted: Instant::now(),
+        expiry,
+        bytes,
+        _node: node,
+        _flow: flow,
+    });
+    drop(items);
+    if wake {
+        shared.incoming.ready.notify_one();
     }
 }
 
@@ -805,7 +1245,7 @@ fn current_epoch(shared: &FlowShared) -> Result<u32> {
 }
 
 fn rekey_proof(shared: &FlowShared, epoch: u32) -> Result<Vec<u8>> {
-    Ok(shared
+    shared
         .live
         .lock()
         .unwrap()
@@ -813,7 +1253,7 @@ fn rekey_proof(shared: &FlowShared, epoch: u32) -> Result<Vec<u8>> {
         .ok_or(FlowError::Closed)?
         .keys
         .current
-        .seal(KIND_REKEY, 0, &epoch.to_be_bytes())?)
+        .seal(KIND_REKEY, 0, &epoch.to_be_bytes())
 }
 
 fn check_rekey(shared: &FlowShared, wire: &[u8], expected: u32) -> Result<()> {
@@ -960,11 +1400,13 @@ async fn rotate(
         .verified_control(binding.remote(), 16 * 1024)
         .ok_or(FlowError::QueueFull)?;
     let mut keys = security::noise_xx(control, binding, identity, next).await?;
+    shared.transition.arm(next);
     let bound = confirm(control, &mut keys, &shared.clock, binding.role).await?;
     let mut slot = shared.live.lock().unwrap();
     let live = slot.as_mut().ok_or(FlowError::Closed)?;
     live.keys.install(keys, Instant::now())?;
     live.bound = bound;
+    shared.transition.installed(next);
     Ok(())
 }
 
@@ -973,3 +1415,35 @@ async fn rotate(
 mod loopback;
 #[cfg(all(target_os = "linux", feature = "loopback-dataplane"))]
 pub use loopback::{LocalBatch, LocalDatagramFlow, LocalDatagramOptions, LocalDatagramSender};
+
+#[path = "circuit.rs"]
+pub mod circuit;
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn both_relay_hop_clock_bounds_consume_the_original_lease() {
+        let now = Instant::now() + Duration::from_secs(200);
+        let clock = Clock {
+            epoch: now,
+            wall: SystemTime::now(),
+        };
+        let local = clock.timestamp(now);
+        // Equal clocks, 1 ms tuple/transit uncertainty per calibration.
+        let two_hop = |age: Duration| {
+            let bound = ClockBound {
+                peer_minus_local_max: 1000,
+                calibrated: now - age,
+            };
+            let upper = bound.peer_upper_at(&clock, now).unwrap();
+            let at_relay = local_handoff_deadline(now, upper, local + 140_000)?;
+            local_handoff_deadline(now, upper, clock.timestamp(at_relay))
+        };
+        assert!(two_hop(Duration::from_secs(172)).is_none());
+        let expiry = two_hop(Duration::from_secs(10)).unwrap();
+        assert!(expiry.duration_since(now) > Duration::from_millis(120));
+        assert!(expiry.duration_since(now) < Duration::from_millis(140));
+    }
+}

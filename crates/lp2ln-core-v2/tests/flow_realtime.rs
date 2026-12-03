@@ -13,6 +13,224 @@ use lp2ln_core_v2::{Packet, PeerId};
 const PROTOCOL: u16 = 0xff81;
 const MAX_WAIT: Duration = Duration::from_secs(12);
 
+#[cfg(all(target_os = "linux", feature = "loopback-dataplane"))]
+#[path = "flow_realtime/local_rate.rs"]
+mod local_rate;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn mixed_streams_control_and_scheduled_datagrams() {
+    use lp2ln_core_v2::flow::{
+        DatagramRequirements, Dispatch, FlowScheduler, RoutingPolicy, TrafficClass,
+    };
+    let (b_node, addr) = listener(true).await;
+    let a_node = dialer().await;
+    for policy in [RoutingPolicy::RelayOnly, RoutingPolicy::MultiHopRequired] {
+        let err = a_node
+            .open_direct_flow(&b_node.peer_id().into(), addr, PROTOCOL, policy)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.downcast_ref::<FlowError>(),
+            Some(&FlowError::Unsupported)
+        );
+    }
+    let (a, b) = open(&a_node, &b_node, addr).await;
+    let (mut second, mut second_rx) = open(&a_node, &b_node, addr).await;
+    let (a, b) = tokio::try_join!(a.into_stream_session(), b.into_stream_session()).unwrap();
+    let mut b = b;
+    let (bulk_a, bulk_b) = tokio::try_join!(a.open_stream(), b.accept_stream()).unwrap();
+    let (other_a, other_b) = tokio::try_join!(a.open_stream(), b.accept_stream()).unwrap();
+    let (mut writer, _) = bulk_a.split();
+    let (_, mut reader) = bulk_b.split();
+    let (_, mut reply_reader) = other_a.split();
+    let (mut reply_writer, _) = other_b.split();
+    let ctrl_a = a.flow().control();
+    let ctrl_b = b.flow().control();
+    let limits = DatagramRequirements {
+        class: TrafficClass::LatencySensitive,
+        max_payload: 120,
+        max_queue_age: Duration::from_secs(1),
+        max_packet_age: Duration::from_secs(2),
+        bytes_per_second: 24_000,
+        burst_bytes: 4096,
+        queue_bytes: 4096,
+    };
+    let mut scheduler = FlowScheduler::new(2, 8192);
+    assert_eq!(
+        scheduler.attach(a.flow(), TrafficClass::Interactive, limits),
+        Err(FlowError::Unsupported)
+    );
+    let hi = scheduler
+        .attach(a.flow(), TrafficClass::LatencySensitive, limits)
+        .unwrap();
+    let low_limits = DatagramRequirements {
+        class: TrafficClass::Background,
+        ..limits
+    };
+    let lo = scheduler
+        .attach(&second, TrafficClass::Background, low_limits)
+        .unwrap();
+    let t = Instant::now();
+    for i in 0..14 {
+        for lane in [lo, hi] {
+            scheduler
+                .enqueue(lane, &[i; 120], t, t + Duration::from_secs(2))
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        scheduler.enqueue(lo, &[0; 121], t, t + Duration::from_secs(1)),
+        Err(FlowError::TooLarge)
+    );
+    for _ in 0..20 {
+        if scheduler.enqueue(lo, &[99; 120], t, t + Duration::from_secs(2))
+            == Err(FlowError::QueueFull)
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        scheduler.enqueue(lo, &[99; 120], t, t + Duration::from_secs(2)),
+        Err(FlowError::QueueFull)
+    );
+    let send = async {
+        let mut first_low = None;
+        for visit in 0..80 {
+            match scheduler.dispatch() {
+                Dispatch::Sent(id) if id == second.id() => {
+                    first_low.get_or_insert(visit);
+                }
+                Dispatch::Sent(_) => {}
+                Dispatch::Idle => break,
+                other => panic!("unexpected admission {other:?}"),
+            }
+        }
+        assert!(first_low.unwrap() < 5);
+    };
+    tokio::time::timeout(MAX_WAIT, async {
+        tokio::join!(
+            send,
+            async {
+                for seq in 0..128 {
+                    writer.send(&vec![seq; 4096]).await.unwrap();
+                }
+                writer.finish().await.unwrap();
+            },
+            async {
+                for seq in 0..128 {
+                    assert_eq!(reader.recv().await.unwrap().unwrap(), vec![seq; 4096]);
+                }
+                assert!(reader.recv().await.unwrap().is_none());
+            },
+            async {
+                reply_writer.send(b"independent stream").await.unwrap();
+                reply_writer.finish().await.unwrap();
+            },
+            async {
+                assert_eq!(
+                    reply_reader.recv().await.unwrap().unwrap(),
+                    b"independent stream"
+                );
+                assert!(reply_reader.recv().await.unwrap().is_none());
+            },
+            async {
+                let (left, right) =
+                    tokio::try_join!(ctrl_a.exchange(b"request"), ctrl_b.exchange(b"response"))
+                        .unwrap();
+                assert_eq!(left, b"response");
+                assert_eq!(right, b"request");
+            },
+            async {
+                let mut first = std::collections::BTreeSet::new();
+                let mut background = std::collections::BTreeSet::new();
+                for _ in 0..14 {
+                    first.insert(b.recv().await.unwrap()[0]);
+                }
+                while background.len() < 14 {
+                    let value = second_rx.recv().await.unwrap()[0];
+                    if value < 14 {
+                        background.insert(value);
+                    }
+                }
+                assert_eq!(first, (0..14).collect());
+                assert_eq!(background, (0..14).collect());
+            }
+        );
+    })
+    .await
+    .unwrap();
+    scheduler.detach(lo);
+    let replacement = scheduler
+        .attach(&second, TrafficClass::Background, low_limits)
+        .unwrap();
+    scheduler.detach(lo);
+    let now = Instant::now();
+    assert_eq!(
+        scheduler.enqueue(lo, b"x", now, now + Duration::from_secs(1)),
+        Err(FlowError::Closed)
+    );
+    assert_eq!(
+        scheduler.enqueue(replacement, b"x", now - Duration::from_secs(2), now),
+        Err(FlowError::Expired)
+    );
+    scheduler.detach(replacement);
+    let t = Instant::now();
+    scheduler
+        .enqueue(hi, b"late", t, t + Duration::from_millis(5))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        scheduler.dispatch(),
+        Dispatch::Dropped(a.flow().id(), FlowError::Expired)
+    );
+    second.close();
+    a_node.stop().await.unwrap();
+    b_node.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordered_stream_limits_truncation_and_slot_recovery() {
+    use lp2ln_core_v2::flow::STREAM_PAYLOAD;
+    let (b_node, addr) = listener(true).await;
+    let a_node = dialer().await;
+    let (a, b) = open(&a_node, &b_node, addr).await;
+    let (a, b) = tokio::try_join!(a.into_stream_session(), b.into_stream_session()).unwrap();
+    tokio::time::timeout(MAX_WAIT, async {
+        let mut active = Vec::new();
+        for _ in 0..8 {
+            active.push(tokio::try_join!(b.open_stream(), a.accept_stream()).unwrap());
+        }
+        let denied = b.open_stream().await.err().unwrap();
+        assert_eq!(
+            denied.downcast_ref::<FlowError>(),
+            Some(&FlowError::QueueFull)
+        );
+        drop(active.pop());
+        let (left, right) = tokio::try_join!(b.open_stream(), a.accept_stream()).unwrap();
+        let (mut out, _) = left.split();
+        let (_, mut input) = right.split();
+        assert_eq!(
+            out.send(&vec![0; STREAM_PAYLOAD + 1])
+                .await
+                .unwrap_err()
+                .downcast_ref::<FlowError>(),
+            Some(&FlowError::TooLarge)
+        );
+        out.send(b"partial transfer").await.unwrap();
+        assert_eq!(input.recv().await.unwrap().unwrap(), b"partial transfer");
+        drop(out);
+        assert!(
+            input.recv().await.is_err(),
+            "bare FIN accepted as complete transfer"
+        );
+    })
+    .await
+    .unwrap();
+    a_node.stop().await.unwrap();
+    b_node.stop().await.unwrap();
+}
+
 fn options() -> NodeOptions {
     let mut opts = NodeOptions::empty()
         .allow_unsigned_packets(false)
@@ -30,13 +248,29 @@ fn options() -> NodeOptions {
 }
 
 async fn listener(enable: bool) -> (NodeRuntime, SocketAddr) {
+    listener_at(enable, "127.0.0.1:0".parse().unwrap()).await
+}
+
+async fn listener_at(enable: bool, address: SocketAddr) -> (NodeRuntime, SocketAddr) {
+    listener_with_rate(enable, address, 10_000).await
+}
+
+async fn listener_with_rate(
+    enable: bool,
+    address: SocketAddr,
+    rate: u32,
+) -> (NodeRuntime, SocketAddr) {
     let config = QuicTransportOptions {
         enable_realtime_flows: enable,
         ..Default::default()
     };
     let mut node = NodeBuilder::new()
-        .add_transport(Arc::new(QuicTransport::new_listener(None, config)))
-        .build(options().with_listen("quic", "127.0.0.1:0".parse().unwrap()))
+        .add_transport(Arc::new(
+            QuicTransport::new_listener(None, config)
+                .with_flow_packets_per_second(rate)
+                .unwrap(),
+        ))
+        .build(options().with_listen("quic", address))
         .unwrap();
     let mut events = node.core_bus().subscribe_events();
     node.start().await.unwrap();
@@ -54,17 +288,127 @@ async fn listener(enable: bool) -> (NodeRuntime, SocketAddr) {
     (node, bound)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn remote_sender_cannot_raise_the_receivers_packet_budget() {
+    let (receiver, addr) = listener_with_rate(true, "127.0.0.1:0".parse().unwrap(), 1).await;
+    let sender = dialer_with_rate(200_000).await;
+    let (a, mut b) = open(&sender, &receiver, addr).await;
+    let start = Instant::now();
+    let send = async {
+        let tx = a.sender();
+        for _ in 0..24 {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            assert_eq!(tx.try_send_batch(&[(b"x".as_slice(), deadline); 8]), Ok(8));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let receive = async {
+        let mut batch = Vec::new();
+        while let Ok(result) =
+            tokio::time::timeout(Duration::from_millis(600), b.recv_batch(&mut batch, 32)).await
+        {
+            result.unwrap();
+        }
+    };
+    tokio::join!(send, receive);
+    let metrics = b.metrics();
+    assert!(metrics.authenticated <= 128 + start.elapsed().as_secs());
+    assert!(metrics.authenticated >= 8 && metrics.overloaded > 0);
+    assert_eq!(metrics.invalid + metrics.replay, 0);
+    drop((a, b));
+    sender.stop().await.unwrap();
+    receiver.stop().await.unwrap();
+}
+
 async fn dialer() -> NodeRuntime {
+    dialer_with_rate(10_000).await
+}
+
+async fn dialer_with_rate(rate: u32) -> NodeRuntime {
     let config = QuicTransportOptions {
         enable_realtime_flows: true,
         ..Default::default()
     };
     let mut node = NodeBuilder::new()
-        .add_transport(Arc::new(QuicTransport::new_dial(config)))
+        .add_transport(Arc::new(
+            QuicTransport::new_dial(config)
+                .with_flow_packets_per_second(rate)
+                .unwrap(),
+        ))
         .build(options())
         .unwrap();
     node.start().await.unwrap();
     node
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn bounded_wan_batch_interoperates_with_single_datagrams_and_rekey() {
+    use lp2ln_core_v2::flow::{FlowBatchError, MAX_DATAGRAM_BATCH};
+
+    let (receiver, addr) = listener_at(true, "[::1]:0".parse().unwrap()).await;
+    let sender = dialer_with_rate(1).await;
+    let (a, mut b) = open(&sender, &receiver, addr).await;
+    let tx = a.sender();
+    let large = vec![2; tx.max_payload()];
+    let oversized = vec![3; 4097];
+    let expiry = Instant::now() + Duration::from_secs(2);
+    let now = Instant::now();
+    let record = (b"a".as_slice(), expiry);
+    for (records, cause) in [
+        (vec![record, (&oversized, expiry)], FlowError::TooLarge),
+        (vec![record, (b"b", now)], FlowError::Expired),
+        (vec![record; MAX_DATAGRAM_BATCH + 1], FlowError::TooLarge),
+    ] {
+        assert_eq!(
+            tx.try_send_batch(&records),
+            Err(FlowBatchError { admitted: 0, cause })
+        );
+    }
+    assert_eq!(a.metrics().transport_admitted, 0);
+    let mut batch = Vec::new();
+    assert_eq!(b.recv_batch(&mut batch, 0).await, Err(FlowError::TooLarge));
+    let stats_before = tx.udp_stats();
+    assert_eq!(
+        tx.try_send_batch(&[record, (&large, expiry), (b"xyz", expiry)]),
+        Ok(3)
+    );
+    assert_eq!(
+        tx.clone()
+            .try_send_batch(&[record; MAX_DATAGRAM_BATCH])
+            .unwrap_err()
+            .cause,
+        FlowError::Paced
+    );
+    let mut delivered = Vec::new();
+    tokio::time::timeout(MAX_WAIT, async {
+        while delivered.len() < 3 {
+            let n = b.recv_batch(&mut batch, 2).await.unwrap();
+            assert!((1..=2).contains(&n));
+            for (bytes, deadline) in batch.drain(..) {
+                assert!(deadline > Instant::now());
+                delivered.push(bytes);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(delivered.iter().any(|b| b.as_ref() == large));
+    assert!(delivered.iter().any(|b| b.as_ref() == b"a"));
+    assert!(delivered.iter().any(|b| b.as_ref() == b"xyz"));
+    assert!(tx.udp_stats().tx_payload_bytes > stats_before.tx_payload_bytes);
+    assert!(tx.udp_stats().tx_datagrams > stats_before.tx_datagrams);
+    a.rotate_keys().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    tx.try_send_batch(&[(b"new epoch", deadline), (b"two", deadline)])
+        .unwrap();
+    let mut last = [b.recv().await.unwrap(), b.recv().await.unwrap()];
+    last.sort_unstable();
+    assert_eq!(last[0].as_ref(), b"new epoch");
+    assert_eq!(last[1].as_ref(), b"two");
+    assert_eq!(b.metrics().invalid + b.metrics().replay, 0);
+    drop((a, b));
+    sender.stop().await.unwrap();
+    receiver.stop().await.unwrap();
 }
 
 async fn open(a: &NodeRuntime, b: &NodeRuntime, address: SocketAddr) -> (Flow, Flow) {
@@ -87,7 +431,14 @@ async fn open(a: &NodeRuntime, b: &NodeRuntime, address: SocketAddr) -> (Flow, F
     (a, b)
 }
 
-async fn fire(tx: FlowSender, size: usize, n: u16, period: Duration, ttl: Duration) {
+async fn fire(
+    tx: FlowSender,
+    size: usize,
+    n: u16,
+    period: Duration,
+    ttl: Duration,
+    done: tokio::sync::oneshot::Sender<()>,
+) {
     assert!(tx.max_payload() >= size, "MTU holds {}", tx.max_payload());
     let mut timer = tokio::time::interval(period);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -97,13 +448,31 @@ async fn fire(tx: FlowSender, size: usize, n: u16, period: Duration, ttl: Durati
         data[..2].copy_from_slice(&seq.to_be_bytes());
         tx.try_send(&data, Instant::now() + ttl).unwrap();
     }
+    let _ = done.send(());
 }
 
-async fn observe(rx: &mut Flow, size: usize, n: u16) -> usize {
+async fn observe(
+    rx: &mut Flow,
+    size: usize,
+    n: u16,
+    ttl: Duration,
+    done: tokio::sync::oneshot::Receiver<()>,
+) -> usize {
     let mut seen = std::collections::BTreeSet::new();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    // A delayed sender tick is still an offer with a fresh deadline. A fixed
+    // observation window from test startup could finish before all offers on
+    // coarser platform timers. Drain for the original TTL after the last offer.
+    let drain = async {
+        done.await.unwrap();
+        tokio::time::sleep(ttl).await
+    };
+    tokio::pin!(drain);
+    tokio::time::timeout(MAX_WAIT, async {
         while seen.len() < usize::from(n) {
-            let item = rx.recv().await.unwrap();
+            let item = tokio::select! {
+                _ = &mut drain => break,
+                result = rx.recv() => result.unwrap(),
+            };
             assert_eq!(item.len(), size);
             assert!(item[2..].iter().all(|&b| b == 0x42));
             let seq = u16::from_be_bytes(item[..2].try_into().unwrap());
@@ -111,7 +480,7 @@ async fn observe(rx: &mut Flow, size: usize, n: u16) -> usize {
         }
     })
     .await
-    .ok();
+    .expect("Flow generator and drain exceeded the test deadline");
     seen.len()
 }
 
@@ -126,11 +495,13 @@ async fn duplex(
     let a_tx = a.sender();
     let b_tx = b.sender();
     let ttl = Duration::from_millis(650);
+    let (a_done, observe_a) = tokio::sync::oneshot::channel();
+    let (b_done, observe_b) = tokio::sync::oneshot::channel();
     let (_, _, a_count, b_count) = tokio::join!(
-        fire(a_tx, size, frames, period, ttl),
-        fire(b_tx, size, frames, period, ttl),
-        observe(a, size, frames),
-        observe(b, size, frames),
+        fire(a_tx, size, frames, period, ttl, a_done),
+        fire(b_tx, size, frames, period, ttl, b_done),
+        observe(a, size, frames, ttl, observe_b),
+        observe(b, size, frames, ttl, observe_a),
     );
     eprintln!(
         "size={size} period_us={} min={minimum} observed={a_count}/{b_count}",
@@ -687,4 +1058,251 @@ async fn local_options_share_rate_limit_across_senders() {
     drop((left, right, first, second));
     a.stop().await.unwrap();
     b.stop().await.unwrap();
+}
+
+fn private_dialer(
+    relay: &NodeRuntime,
+    addr: SocketAddr,
+) -> lp2ln_core_v2::flow::circuit::CircuitDialer {
+    lp2ln_core_v2::flow::circuit::CircuitDialer::new(
+        NodeKeypair::generate(),
+        relay.peer_id().into(),
+        addr,
+        10_000,
+    )
+    .unwrap()
+}
+
+async fn relay_hop(
+    client: &lp2ln_core_v2::flow::circuit::CircuitDialer,
+    relay: &NodeRuntime,
+) -> (Flow, Flow) {
+    use lp2ln_core_v2::flow::circuit::CIRCUIT_PROTOCOL;
+    relay
+        .authorize_realtime_peer(&client.hop_peer_id(), CIRCUIT_PROTOCOL)
+        .unwrap();
+    tokio::time::timeout(MAX_WAIT, async {
+        tokio::try_join!(client.open_hop(), relay.accept_realtime_flow())
+    })
+    .await
+    .expect("relay hop timeout")
+    .expect("authenticated relay hop")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn relay_circuit_authenticates_scoped_endpoints_rotates_and_closes_both_legs() {
+    use lp2ln_core_v2::flow::circuit::*;
+    use tokio_util::sync::CancellationToken;
+
+    let (r, addr) = listener(true).await;
+    let a = private_dialer(&r, addr);
+    let b = private_dialer(&r, addr);
+    let (ah, ra) = relay_hop(&a, &r).await;
+    let (bh, rb) = relay_hop(&b, &r).await;
+    let r_id = PeerId::from(r.peer_id());
+    let a_hop_id = a.hop_peer_id();
+    let b_hop_id = b.hop_peer_id();
+    let a_id = CircuitIdentity::generate();
+    let b_id = CircuitIdentity::generate();
+    let (a_scoped, b_scoped) = (a_id.peer_id(), b_id.peer_id());
+    assert_ne!(a_scoped, a_hop_id);
+    assert_ne!(b_scoped, b_hop_id);
+    let relay = CircuitRelay::new(CircuitLimits {
+        burst_bytes: 256,
+        ..Default::default()
+    })
+    .unwrap();
+    let owner = relay.clone();
+    let stop = CancellationToken::new();
+    let cancel = stop.clone();
+    let forward = tokio::spawn(async move {
+        owner
+            .serve(ra, rb, &a_hop_id, &b_hop_id, cancel)
+            .await
+            .unwrap()
+    });
+    let (left, right) = tokio::try_join!(
+        CircuitEndpoint::connect(
+            ah,
+            &r_id,
+            &a_id,
+            &b_scoped,
+            PROTOCOL,
+            CircuitSide::Initiator
+        ),
+        CircuitEndpoint::connect(
+            bh,
+            &r_id,
+            &b_id,
+            &a_scoped,
+            PROTOCOL,
+            CircuitSide::Responder
+        ),
+    )
+    .unwrap();
+    let (mut left, mut right) = (left, right);
+    assert_eq!(relay.active(), 1);
+    assert_eq!(left.id(), right.id());
+    assert_eq!(
+        left.try_send(b"stale", Instant::now()),
+        Err(FlowError::Expired)
+    );
+    assert_eq!(
+        left.try_send(
+            &vec![0; left.max_payload() + 1],
+            Instant::now() + Duration::from_secs(1)
+        ),
+        Err(FlowError::TooLarge)
+    );
+    let ttl = Duration::from_secs(1);
+    left.try_send(b"before rotate", Instant::now() + ttl)
+        .unwrap();
+    assert_eq!(
+        &tokio::time::timeout(MAX_WAIT, right.recv())
+            .await
+            .unwrap()
+            .unwrap()[..],
+        b"before rotate"
+    );
+    tokio::try_join!(left.rotate_hop_keys(), right.rotate_hop_keys()).unwrap();
+    left.rotate_keys().await.unwrap();
+    let (lc, rc) = (left.control(), right.control());
+    let (reply, request) =
+        tokio::try_join!(lc.exchange(b"request"), rc.exchange(b"reply")).unwrap();
+    assert_eq!(reply, b"reply");
+    assert_eq!(request, b"request");
+    right
+        .try_send(b"after rotate", Instant::now() + ttl)
+        .unwrap();
+    assert_eq!(
+        &tokio::time::timeout(MAX_WAIT, left.recv())
+            .await
+            .unwrap()
+            .unwrap()[..],
+        b"after rotate"
+    );
+    // Larger than the assigned circuit byte burst, but smaller than the hop
+    // MTU. Drain a sentinel to prove that quota refusal preserves the route.
+    left.try_send(&[0x5c; 256], Instant::now() + ttl).unwrap();
+    left.try_send(b"sentinel", Instant::now() + ttl).unwrap();
+    assert_eq!(
+        &tokio::time::timeout(MAX_WAIT, right.recv())
+            .await
+            .unwrap()
+            .unwrap()[..],
+        b"sentinel"
+    );
+    stop.cancel();
+    let stats = tokio::time::timeout(MAX_WAIT, forward)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (stats.left_rx, stats.right_rx, stats.left_tx, stats.right_tx),
+        (3, 1, 1, 2)
+    );
+    assert_eq!(stats.end, RelayEnd::Cancelled);
+    assert_eq!(stats.forwarded, 3);
+    assert_eq!(stats.received, 4);
+    assert_eq!(stats.dropped, 1);
+    assert_eq!(stats.quota_drops, 1);
+    assert_eq!(relay.active(), 0);
+    assert_eq!(
+        tokio::time::timeout(MAX_WAIT, left.recv()).await.unwrap(),
+        Err(FlowError::Closed)
+    );
+    assert_eq!(
+        tokio::time::timeout(MAX_WAIT, right.recv()).await.unwrap(),
+        Err(FlowError::Closed)
+    );
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    r.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn relay_circuit_refuses_unapproved_pair_and_wrong_endpoint_identity() {
+    use lp2ln_core_v2::flow::circuit::*;
+    use tokio_util::sync::CancellationToken;
+
+    let (r, addr) = listener(true).await;
+    let a = private_dialer(&r, addr);
+    let b = private_dialer(&r, addr);
+    let (ah, ra) = relay_hop(&a, &r).await;
+    let (bh, rb) = relay_hop(&b, &r).await;
+    let relay = CircuitRelay::new(Default::default()).unwrap();
+    let (a_hop_id, b_hop_id) = (a.hop_peer_id(), b.hop_peer_id());
+    assert!(
+        relay
+            .serve(ra, rb, &b_hop_id, &a_hop_id, CancellationToken::new())
+            .await
+            .is_err()
+    );
+    assert_eq!(relay.active(), 0);
+    drop((ah, bh));
+
+    let (ah, ra) = relay_hop(&a, &r).await;
+    let (bh, rb) = relay_hop(&b, &r).await;
+    let r_id = r.peer_id().into();
+    let a_id = CircuitIdentity::generate();
+    let b_id = CircuitIdentity::generate();
+    let (a_scoped, wrong) = (a_id.peer_id(), CircuitIdentity::generate().peer_id());
+    let stop = CancellationToken::new();
+    let owner = relay.clone();
+    let cancel = stop.clone();
+    let forward = tokio::spawn(async move {
+        owner
+            .serve(ra, rb, &a_hop_id, &b_hop_id, cancel)
+            .await
+            .unwrap()
+    });
+    let (left, right) = tokio::join!(
+        CircuitEndpoint::connect(ah, &r_id, &a_id, &wrong, PROTOCOL, CircuitSide::Initiator),
+        CircuitEndpoint::connect(
+            bh,
+            &r_id,
+            &b_id,
+            &a_scoped,
+            PROTOCOL,
+            CircuitSide::Responder
+        ),
+    );
+    assert!(left.is_err() && right.is_err());
+    stop.cancel();
+    assert_eq!(forward.await.unwrap().forwarded, 0);
+    assert_eq!(relay.active(), 0);
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    r.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_circuit_privacy_requires_isolated_dialer() {
+    use lp2ln_core_v2::flow::circuit::*;
+    let (r, addr) = listener(true).await;
+    let ordinary = dialer().await;
+    let relay = r.peer_id().into();
+    r.authorize_realtime_peer(&ordinary.peer_id().into(), CIRCUIT_PROTOCOL)
+        .unwrap();
+    let (hop, _accepted) = tokio::try_join!(
+        ordinary.open_realtime_flow(&relay, addr, CIRCUIT_PROTOCOL),
+        r.accept_realtime_flow()
+    )
+    .unwrap();
+    let local = CircuitIdentity::generate();
+    let remote = CircuitIdentity::generate().peer_id();
+    let reason = CircuitEndpoint::connect(
+        hop,
+        &relay,
+        &local,
+        &remote,
+        PROTOCOL,
+        CircuitSide::Initiator,
+    )
+    .await
+    .err()
+    .expect("public hop admitted for private endpoint");
+    assert!(reason.to_string().contains("dedicated relay dialer"));
+    ordinary.stop().await.unwrap();
+    r.stop().await.unwrap();
 }

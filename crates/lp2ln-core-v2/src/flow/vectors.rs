@@ -219,16 +219,16 @@ fn authenticated_records_survive_reordering_and_reject_corruption_duplicates_and
         forgery[last] ^= 0x40;
         assert!(matches!(
             b.open(KIND_DATA, &forgery),
-            Err(RecordError::Invalid)
+            Err(RecordError::Authentication)
         ));
         assert!(matches!(
             a.open(KIND_DATA, &records[0].1),
-            Err(RecordError::Invalid)
+            Err(RecordError::Authentication)
         ));
         let (_, mut unrelated) = fresh_record_pair(0);
         assert!(matches!(
             unrelated.open(KIND_DATA, &records[0].1),
-            Err(RecordError::Invalid)
+            Err(RecordError::Authentication)
         ));
         for group in records.chunks_mut(64) {
             group.shuffle(&mut rng);
@@ -286,6 +286,51 @@ fn noise_identity_certificate_requires_expected_role_binding_and_static_key() {
     assert!(verify(local.peer_id(), Role::Initiator, &key, &cert).is_err());
     assert!(verify(local.peer_id(), Role::Responder, &[99; 32], &cert).is_err());
     assert!(verify(local.peer_id(), Role::Responder, &key, &[0; 72]).is_err());
+}
+
+#[tokio::test]
+async fn datagram_ahead_of_final_rekey_ack_waits_only_for_authorized_epoch() {
+    use super::super::realtime::EpochTransition;
+    use tokio_util::sync::CancellationToken;
+    let (_, old_rx) = fresh_record_pair(0);
+    let (mut new_tx, new_rx) = fresh_record_pair(1);
+    let mut keys = Epochs::new(old_rx);
+    let gate = EpochTransition::new();
+    let stop = CancellationToken::new();
+    let record = new_tx
+        .seal(KIND_DATA, 12000, b"before ordered ack")
+        .unwrap();
+    let now = Instant::now();
+    assert_eq!(keys.open_data(&record, now), Err(RecordError::Epoch));
+    assert_eq!(gate.candidate(&record), None);
+    gate.arm(1);
+    let mut unrelated = record.clone();
+    unrelated[..4].copy_from_slice(&2_u32.to_be_bytes());
+    assert_eq!(gate.candidate(&unrelated), None);
+    assert_eq!(gate.candidate(&record[..4]), None);
+    let epoch = gate.candidate(&record).unwrap();
+    let wait = gate.wait(epoch, &stop);
+    tokio::pin!(wait);
+    assert!(futures::poll!(&mut wait).is_pending());
+    keys.install(new_rx, now).unwrap();
+    gate.installed(1);
+    assert!(wait.await.unwrap());
+    assert!(gate.wait(epoch, &stop).await.unwrap());
+    assert_eq!(gate.candidate(&record), None);
+    let mut tampered = record.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        keys.open_data(&tampered, now),
+        Err(RecordError::Authentication)
+    );
+    assert_eq!(
+        keys.open_data(&record, now).unwrap(),
+        (12000, b"before ordered ack".to_vec())
+    );
+    assert_eq!(keys.open_data(&record, now), Err(RecordError::Replay));
+    gate.arm(2);
+    stop.cancel();
+    assert!(gate.wait(2, &stop).await.is_err());
 }
 
 #[test]

@@ -1,0 +1,32 @@
+{
+  "peers": 1,
+  "flows_per_peer": 3,
+  "duration_s": 10,
+  "rounds": 1,
+  "duplex": true,
+  "rekey_s": null,
+  "workloads": [
+    {
+      "payload_bytes": 120,
+      "target_pps": 50,
+      "burst": 1,
+      "deadline_ms": 250,
+      "traffic_class": "latency_sensitive"
+    },
+    {
+      "payload_bytes": 900,
+      "bitrate_bps": 720000,
+      "burst": 4,
+      "deadline_ms": 300,
+      "traffic_class": "throughput_oriented"
+    },
+    {
+      "payload_bytes": 80,
+      "target_pps": 10,
+      "burst": 1,
+      "deadline_ms": 250,
+      "stream_bytes": 4194304,
+      "traffic_class": "background"
+    }
+  ]
+}

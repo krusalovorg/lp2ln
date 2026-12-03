@@ -1,0 +1,16 @@
+{
+  "peers": 1,
+  "flows_per_peer": 1,
+  "duration_s": 10,
+  "rounds": 1,
+  "duplex": true,
+  "rekey_s": null,
+  "workloads": [
+    {
+      "payload_bytes": 1000,
+      "bitrate_bps": 8000000,
+      "burst": 4,
+      "deadline_ms": 300
+    }
+  ]
+}
