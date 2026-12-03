@@ -100,7 +100,7 @@ impl Offer {
     }
 }
 
-fn peer_key(peer: &str) -> Result<VerifyingKey> {
+pub(crate) fn peer_key(peer: &str) -> Result<VerifyingKey> {
     ensure!(
         peer.len() == 66 && !peer.bytes().any(|b| b.is_ascii_uppercase()),
         "invalid canonical Peer ID"
@@ -231,8 +231,8 @@ impl ControlStream {
 pub(crate) struct EndpointBinding {
     pub(crate) id: FlowId,
     pub(crate) protocol: u16,
-    initiator: String,
-    responder: String,
+    pub(crate) initiator: String,
+    pub(crate) responder: String,
     pub(crate) role: Role,
 }
 
@@ -427,6 +427,7 @@ pub(crate) async fn noise_xx(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RecordError {
     Invalid,
+    Authentication,
     Replay,
     Epoch,
 }
@@ -544,27 +545,24 @@ impl RecordKeys {
         let cipher = &wire[LOOKUP_HEADER..];
         let used = self.scratch.use_bytes(cipher.len());
         let plain = &mut used.0.as_mut_bytes()[..cipher.len()];
-        let result = (|| {
-            let len = self
-                .state
-                .read_message(nonce, cipher, plain)
-                .map_err(|_| RecordError::Invalid)?;
-            if len < RECORD_HEADER
-                || plain[0] != VERSION
-                || plain[1..17] != self.id.0
-                || plain[17..29] != wire[..12]
-                || plain[29] != kind
-                || plain[30] != (self.role.wire() ^ 1)
-            {
-                return Err(RecordError::Invalid);
-            }
-            if !self.replay[lane].check_and_record(seq) {
-                return Err(RecordError::Replay);
-            }
-            let expiry = u64::from_be_bytes(plain[31..39].try_into().unwrap());
-            Ok((expiry, read(expiry, &plain[RECORD_HEADER..len])))
-        })();
-        result
+        let len = self
+            .state
+            .read_message(nonce, cipher, plain)
+            .map_err(|_| RecordError::Authentication)?;
+        if len < RECORD_HEADER
+            || plain[0] != VERSION
+            || plain[1..17] != self.id.0
+            || plain[17..29] != wire[..12]
+            || plain[29] != kind
+            || plain[30] != (self.role.wire() ^ 1)
+        {
+            return Err(RecordError::Invalid);
+        }
+        if !self.replay[lane].check_and_record(seq) {
+            return Err(RecordError::Replay);
+        }
+        let expiry = u64::from_be_bytes(plain[31..39].try_into().unwrap());
+        Ok((expiry, read(expiry, &plain[RECORD_HEADER..len])))
     }
 
     pub(crate) fn epoch(&self) -> u32 {
@@ -609,21 +607,9 @@ impl Epochs {
         }
     }
 
-    pub(crate) fn open_data(
-        &mut self,
-        wire: &[u8],
-        now: Instant,
-    ) -> Result<(u64, Vec<u8>), RecordError> {
-        self.open_kind(KIND_DATA, wire, now)
-    }
-
-    pub(super) fn open_kind(
-        &mut self,
-        kind: u8,
-        wire: &[u8],
-        now: Instant,
-    ) -> Result<(u64, Vec<u8>), RecordError> {
-        self.with_record(kind, wire, now, |_, p| p.to_vec())
+    #[cfg(test)]
+    fn open_data(&mut self, wire: &[u8], now: Instant) -> Result<(u64, Vec<u8>), RecordError> {
+        self.with_record(KIND_DATA, wire, now, |_, p| p.to_vec())
     }
 
     pub(super) fn with_record<T>(

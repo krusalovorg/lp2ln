@@ -36,7 +36,7 @@ impl Default for LocalDatagramOptions {
     fn default() -> Self {
         Self {
             receive_buffer_bytes: SOCKET_REQUEST,
-            packets_per_second: PACKETS_PER_SEC as u32,
+            packets_per_second: DEFAULT_FLOW_PPS,
         }
     }
 }

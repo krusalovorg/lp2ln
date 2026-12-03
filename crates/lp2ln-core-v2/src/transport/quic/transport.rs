@@ -67,13 +67,15 @@ impl RealtimeService {
 }
 
 pub struct QuicTransport {
+    flow_packets_per_second: u32,
     receive_budget: std::sync::Mutex<Option<crate::transport::TransportReceiveBudget>>,
     realtime: Arc<RealtimeService>,
     listen_addr: SocketAddr,
     options: QuicTransportOptions,
     accept_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     endpoint: Arc<Mutex<Option<Arc<Endpoint>>>>,
-    client_endpoint: Arc<Mutex<Option<Arc<Endpoint>>>>,
+    // Keep an endpoint per address family; IPv6 need not be enabled to dial IPv4.
+    client_endpoints: [Mutex<Option<Arc<Endpoint>>>; 2],
     is_listener: bool,
     client_config: quinn::ClientConfig,
     /// Set during start(); used by dial() to attach loss monitoring on outbound sessions.
@@ -88,12 +90,13 @@ impl QuicTransport {
         let client_config = build_client_config(&options).expect("valid QUIC client config");
         Self {
             receive_budget: std::sync::Mutex::new(None),
+            flow_packets_per_second: crate::flow::DEFAULT_FLOW_PPS,
             realtime: RealtimeService::new(),
             listen_addr: listen_addr.unwrap_or_else(|| "0.0.0.0:443".parse().expect("valid addr")),
             options,
             accept_task: Arc::new(Mutex::new(None)),
             endpoint: Arc::new(Mutex::new(None)),
-            client_endpoint: Arc::new(Mutex::new(None)),
+            client_endpoints: Default::default(),
             is_listener: true,
             client_config,
             event_tx: Arc::new(Mutex::new(None)),
@@ -105,19 +108,31 @@ impl QuicTransport {
     pub fn new_dial(options: QuicTransportOptions) -> Self {
         let client_config = build_client_config(&options).expect("valid QUIC client config");
         Self {
+            flow_packets_per_second: crate::flow::DEFAULT_FLOW_PPS,
             receive_budget: std::sync::Mutex::new(None),
             realtime: RealtimeService::new(),
             listen_addr: "0.0.0.0:0".parse().expect("valid addr"),
             options,
             accept_task: Arc::new(Mutex::new(None)),
             endpoint: Arc::new(Mutex::new(None)),
-            client_endpoint: Arc::new(Mutex::new(None)),
+            client_endpoints: Default::default(),
             is_listener: false,
             client_config,
             event_tx: Arc::new(Mutex::new(None)),
             keypair: Arc::new(Mutex::new(None)),
             catalog: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Trusted local packet-rate ceiling per authenticated Flow, per direction.
+    /// Cloned senders share a bucket. The remote peer cannot raise this ceiling.
+    pub fn with_flow_packets_per_second(mut self, packets_per_second: u32) -> Result<Self> {
+        anyhow::ensure!(
+            (1..=5_000_000).contains(&packets_per_second),
+            "invalid Flow packet rate"
+        );
+        self.flow_packets_per_second = packets_per_second;
+        Ok(self)
     }
 
     pub(super) fn receive_ledger(&self) -> Option<Arc<IngressBudget>> {
@@ -138,8 +153,10 @@ impl QuicTransport {
             .transpose()
     }
 
-    async fn get_or_create_client_endpoint(&self) -> Result<Arc<Endpoint>> {
-        let mut slot = self.client_endpoint.lock().await;
+    async fn get_or_create_client_endpoint(&self, remote: SocketAddr) -> Result<Arc<Endpoint>> {
+        let mut slot = self.client_endpoints[usize::from(remote.is_ipv6())]
+            .lock()
+            .await;
         if let Some(endpoint) = slot.as_ref() {
             return Ok(endpoint.clone());
         }
@@ -147,8 +164,8 @@ impl QuicTransport {
             let password = self.options.obfs.password.as_deref().unwrap();
             let runtime = quinn::default_runtime()
                 .ok_or_else(|| anyhow::anyhow!("no async runtime for QUIC obfs client"))?;
-            let std_sock =
-                std::net::UdpSocket::bind("0.0.0.0:0").context("bind QUIC obfs client socket")?;
+            let std_sock = std::net::UdpSocket::bind(client_bind_addr(remote))
+                .context("bind QUIC obfs client socket")?;
             let inner = runtime
                 .wrap_udp_socket(std_sock)
                 .context("wrap QUIC obfs client socket")?;
@@ -161,8 +178,7 @@ impl QuicTransport {
             )
             .context("create QUIC obfs client endpoint")?
         } else {
-            Endpoint::client("0.0.0.0:0".parse().expect("valid addr"))
-                .context("create QUIC client endpoint")?
+            Endpoint::client(client_bind_addr(remote)).context("create QUIC client endpoint")?
         };
         endpoint.set_default_client_config(self.client_config.clone());
         let endpoint = Arc::new(endpoint);
@@ -173,6 +189,13 @@ impl QuicTransport {
 
 const INCOMING_HANDSHAKE_LIMIT: usize = 64;
 const INCOMING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn client_bind_addr(remote: SocketAddr) -> SocketAddr {
+    match remote {
+        SocketAddr::V4(_) => SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+    }
+}
 
 async fn register_session(
     endpoint: Arc<Endpoint>,
@@ -356,6 +379,7 @@ impl Transport for QuicTransport {
         let flow_identity = ctx.keypair.clone();
         let flows = self.realtime.clone();
         let flows_enabled = self.options.enable_realtime_flows;
+        let packets_per_second = self.flow_packets_per_second;
 
         // Store context provided at startup for use by dial_with_peer().
         if let Some(ref tx) = ctx.event_tx {
@@ -438,6 +462,18 @@ impl Transport for QuicTransport {
                     incoming.refuse();
                     continue;
                 }
+                // ALPN is known only after TLS. On a Flow-enabled listener,
+                // verify the return path before allocating handshake credit or
+                // submitting TLS work. Retry tokens and amplification limits
+                // are provided by Quinn and apply to both offered ALPNs.
+                if flows_enabled && !incoming.remote_address_validated() {
+                    if incoming.may_retry() {
+                        let _ = incoming.retry();
+                    } else {
+                        incoming.refuse();
+                    }
+                    continue;
+                }
                 let (credit, pre_auth) = match &shared {
                     Some(b) => {
                         let Some(credit) = b.native(receive_charge) else {
@@ -495,6 +531,7 @@ impl Transport for QuicTransport {
                                         .contains(&(peer.to_owned(), protocol))
                                 },
                                 crate::flow::FlowLifetime {
+                                    packets_per_second,
                                     budget,
                                     native: credit,
                                     pre_auth,
@@ -545,7 +582,9 @@ impl Transport for QuicTransport {
             endpoint.close(0u32.into(), b"transport stopped");
         }
         self.realtime.shutdown().await;
-        self.client_endpoint.lock().await.take();
+        for endpoint in &self.client_endpoints {
+            endpoint.lock().await.take();
+        }
         self.event_tx.lock().await.take();
 
         let accept_handle = {
@@ -603,7 +642,7 @@ impl Transport for QuicTransport {
         let pre_auth = budget
             .pre_auth(64 * 1024)
             .ok_or(crate::flow::FlowError::QueueFull)?;
-        let endpoint = self.get_or_create_client_endpoint().await?;
+        let endpoint = self.get_or_create_client_endpoint(addr).await?;
         let config = super::config::build_flow_client_config(&self.options)?;
         let connecting = endpoint.connect_with(config, addr, "lp2ln.local")?;
         let connection = tokio::select! {
@@ -624,6 +663,7 @@ impl Transport for QuicTransport {
             }),
             |_, _| false,
             crate::flow::FlowLifetime {
+                packets_per_second: self.flow_packets_per_second,
                 budget,
                 native,
                 pre_auth: Some(pre_auth),
@@ -650,7 +690,7 @@ impl Transport for QuicTransport {
     async fn dial(&self, addr: SocketAddr) -> Result<Arc<dyn Session>> {
         crate::info!("[QuicTransport] Dialing {}", addr);
         let credit = self.reserve_connection()?;
-        let endpoint = self.get_or_create_client_endpoint().await?;
+        let endpoint = self.get_or_create_client_endpoint(addr).await?;
         let connecting = endpoint
             .connect(addr, "lp2ln.local")
             .context(format!("quic connect {}", addr))?;
@@ -716,8 +756,8 @@ impl QuicTransport {
         let credit = self.reserve_connection()?;
         let runtime = quinn::default_runtime()
             .ok_or_else(|| anyhow::anyhow!("no async runtime for QUIC obfs dial"))?;
-        let std_sock =
-            std::net::UdpSocket::bind("0.0.0.0:0").context("bind QUIC obfs dial socket")?;
+        let std_sock = std::net::UdpSocket::bind(client_bind_addr(addr))
+            .context("bind QUIC obfs dial socket")?;
         let inner = runtime
             .wrap_udp_socket(std_sock)
             .context("wrap QUIC obfs dial socket")?;
