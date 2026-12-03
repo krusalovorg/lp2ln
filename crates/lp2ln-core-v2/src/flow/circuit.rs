@@ -1,5 +1,6 @@
 //! A provisioned single-hop circuit. Each leg is an authenticated Flow to the relay.
 //! A second, endpoint-only Noise context protects the application payload and control.
+use anyhow::Context;
 use std::collections::HashMap;
 
 use super::*;
@@ -20,6 +21,22 @@ impl CircuitIdentity {
 
     pub fn peer_id(&self) -> PeerId {
         self.0.peer_id().into()
+    }
+
+    /// Application-private storage for a generated scoped key. The public
+    /// invitation contains only peer_id(). The tag distinguishes this file
+    /// from a routable node's untagged signing key.
+    pub fn to_private_record(&self) -> String {
+        format!("lp2ln-circuit-private-v1 {}", self.0.to_hex())
+    }
+
+    pub fn from_private_record(record: &str) -> Result<Self> {
+        let hex = record
+            .strip_prefix("lp2ln-circuit-private-v1 ")
+            .context("invalid scoped key type")?;
+        let key = NodeKeypair::from_hex(hex)
+            .map_err(|_| anyhow::anyhow!("invalid scoped private key"))?;
+        Ok(Self(Arc::new(key)))
     }
 }
 
@@ -109,6 +126,25 @@ pub struct CircuitEndpoint {
     hop_control: FlowControl,
 }
 
+/// A low-frequency snapshot for one authenticated circuit layer.
+#[derive(Clone, Copy, Debug)]
+pub struct CircuitLayerMetrics {
+    pub flow: FlowMetrics,
+    pub epoch: Option<u32>,
+    pub calibration_age: Option<Duration>,
+}
+
+fn layer_metrics(sender: &FlowSender) -> CircuitLayerMetrics {
+    let state = sender.0.live.lock().unwrap();
+    let calibration_age = state.as_ref().map(|live| live.bound.calibrated.elapsed());
+    let epoch = state.as_ref().map(|live| live.keys.current.epoch());
+    CircuitLayerMetrics {
+        flow: sender.metrics(),
+        epoch,
+        calibration_age,
+    }
+}
+
 impl CircuitEndpoint {
     pub async fn connect(
         hop: Flow,
@@ -147,7 +183,11 @@ impl CircuitEndpoint {
             "unexpected relay hop"
         );
         ensure!(
-            remote != relay && identity.peer_id() != *remote && identity.peer_id() != *relay,
+            remote != relay
+                && identity.peer_id() != *remote
+                && identity.peer_id() != *relay
+                && identity.peer_id().as_str() != hop.identity.peer_id()
+                && remote.as_str() != hop.identity.peer_id(),
             "circuit requires separate endpoint and relay identities"
         );
         ensure!(
@@ -238,6 +278,24 @@ impl CircuitEndpoint {
     pub async fn rotate_keys(&self) -> Result<()> {
         self.flow.rotate_keys().await
     }
+    /// Handle for the locally initiated hop. A control rekey can run while
+    /// the endpoint continues draining its independent datagram queue.
+    pub fn hop_control(&self) -> FlowControl {
+        self.hop_control.clone()
+    }
+
+    /// Endpoint and adjacent hop receive counters, key epochs and calibration
+    /// ages, in that order. Contains no addresses or routable identities.
+    pub fn layer_metrics(&self) -> (CircuitLayerMetrics, CircuitLayerMetrics) {
+        let endpoint = &self.flow.sender;
+        let (hop, _) = endpoint
+            .0
+            .circuit_hop
+            .as_ref()
+            .expect("established circuit hop");
+        (layer_metrics(endpoint), layer_metrics(hop))
+    }
+
     /// Each endpoint drives the rekey of its outbound hop independently.
     pub async fn rotate_hop_keys(&self) -> Result<()> {
         self.hop_control.rotate_keys().await
@@ -591,6 +649,15 @@ async fn forward_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_secret_round_trip_requires_scoped_record() {
+        let endpoint = CircuitIdentity::generate();
+        let restored = CircuitIdentity::from_private_record(&endpoint.to_private_record()).unwrap();
+        assert_eq!(restored.peer_id(), endpoint.peer_id());
+        assert!(CircuitIdentity::from_private_record(endpoint.peer_id().as_str()).is_err());
+        assert!(CircuitIdentity::from_private_record(&NodeKeypair::generate().to_hex()).is_err());
+    }
 
     #[test]
     fn reservations_bound_peers_and_node_and_release_on_drop() {

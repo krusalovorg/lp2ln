@@ -2207,8 +2207,12 @@ dependencies = [
  "anyhow",
  "lp2ln-core-v2",
  "opus",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

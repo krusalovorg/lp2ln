@@ -208,6 +208,16 @@ impl ClockBound {
     }
 }
 
+// Convert an authenticated sender expiry into a conservative deadline on
+// this host, also allowing 400 ppm drift over the remaining lease.
+fn local_handoff_deadline(observed: Instant, upper: u64, expiry: u64) -> Option<Instant> {
+    if expiry <= upper {
+        return None;
+    }
+    let remain = (expiry - upper).min(MAX_TTL.as_micros() as u64) * 2500 / 2501;
+    Some(observed + Duration::from_micros(remain))
+}
+
 fn unpack_times<const N: usize>(data: &[u8]) -> Result<[u64; N]> {
     ensure!(data.len() == N * 8, "wrong clock confirmation size");
     Ok(std::array::from_fn(|i| {
@@ -713,17 +723,15 @@ impl Flow {
                     let mut age_max = 0;
                     while delivered < limit {
                         let Some(item) = queue.pop_front() else { break };
-                        if upper >= item.expiry {
+                        let Some(deadline) = local_handoff_deadline(observed, upper, item.expiry)
+                        else {
                             shared.metrics.expired.fetch_add(1, Ordering::Relaxed);
                             continue;
-                        }
+                        };
                         let age = observed.duration_since(item.admitted).as_micros() as u64;
                         age_total += age;
                         age_max = age_max.max(age);
-                        // Same 400 ppm relative clock drift allowance used at calibration.
-                        let remain =
-                            (item.expiry - upper).min(MAX_TTL.as_micros() as u64) * 2500 / 2501;
-                        handoff(item.bytes, observed + Duration::from_micros(remain));
+                        handoff(item.bytes, deadline);
                         delivered += 1;
                     }
                     if delivered > 0 {
@@ -1410,3 +1418,32 @@ pub use loopback::{LocalBatch, LocalDatagramFlow, LocalDatagramOptions, LocalDat
 
 #[path = "circuit.rs"]
 pub mod circuit;
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn both_relay_hop_clock_bounds_consume_the_original_lease() {
+        let now = Instant::now() + Duration::from_secs(200);
+        let clock = Clock {
+            epoch: now,
+            wall: SystemTime::now(),
+        };
+        let local = clock.timestamp(now);
+        // Equal clocks, 1 ms tuple/transit uncertainty per calibration.
+        let two_hop = |age: Duration| {
+            let bound = ClockBound {
+                peer_minus_local_max: 1000,
+                calibrated: now - age,
+            };
+            let upper = bound.peer_upper_at(&clock, now).unwrap();
+            let at_relay = local_handoff_deadline(now, upper, local + 140_000)?;
+            local_handoff_deadline(now, upper, clock.timestamp(at_relay))
+        };
+        assert!(two_hop(Duration::from_secs(172)).is_none());
+        let expiry = two_hop(Duration::from_secs(10)).unwrap();
+        assert!(expiry.duration_since(now) > Duration::from_millis(120));
+        assert!(expiry.duration_since(now) < Duration::from_millis(140));
+    }
+}
